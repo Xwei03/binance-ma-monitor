@@ -166,6 +166,25 @@ def btc(bar):
     btc_cache[bar] = v
     return v
 
+def get_btc_direction():
+    try:
+        d4 = candles("BTC-USDT-SWAP", "4H", 100)
+        if d4 is None or len(d4) < 60: return "MID"
+        p = d4.c.iloc[-1]
+        e20 = ema(d4.c, 20).iloc[-1]
+        e60 = ema(d4.c, 60).iloc[-1]
+        a = atr(d4).iloc[-1]
+        if pd.isna(a) or a <= 0: return "MID"
+        
+        diff = abs(e20 - e60)
+        if e20 > e60 and p > e20 and diff > 0.3 * a:
+            return "LONG"
+        elif e20 < e60 and p < e20 and diff > 0.3 * a:
+            return "SHORT"
+        return "MID"
+    except Exception:
+        return "MID"
+
 def get_btc_vol_status():
     try:
         d4 = candles("BTC-USDT-SWAP", "4H", 100)
@@ -173,10 +192,8 @@ def get_btc_vol_status():
         a = atr(d4)
         recent_atr = a.iloc[-30:].dropna()
         if len(recent_atr) < 20: return "MID"
-        
         current_atr = recent_atr.iloc[-1]
         pct_rank = (recent_atr < current_atr).mean()
-        
         if pct_rank <= 0.35: return "LOW"
         if pct_rank >= 0.70: return "HIGH"
         return "MID"
@@ -371,7 +388,7 @@ def resolve(sym, side, sl, tp, ts0, ts1, tf):
         if r in ("WIN", "LOSS"): return r
     return "UNKNOWN"
 
-def prepare(d, tf, sym, st, sl_type="2k", vol_status="MID"):
+def prepare(d, tf, sym, st, sl_type="2k"):
     if d is None or len(d) < 210: return
     p = d.c.iloc[-1]
     a = atr(d); av = a.iloc[-1]; base = a.iloc[-21:-1].mean()
@@ -402,9 +419,6 @@ def prepare(d, tf, sym, st, sl_type="2k", vol_status="MID"):
         s += 23 + (14 if (.7 <= vr < 2.0 and vr3 >= 1.0) else 8 if (.6 <= vr < 2.0 and vr3 >= 0.9) else 4)
         s += 8 if ((bs > 0) if side=="LONG" else (bs < 0)) else 4 if bs == 0 else 0
         s += 5 if (body < .35 and ar <= 1) else 3 if body < .45 else 0
-
-        if vol_status == "LOW":
-            s += 9
 
         need, need_rr = (73 if tf == "1H" else 72), (1.5 if tf == "1H" else 2.0)
         sl = calc_sl(d, tf, p, side, av, sl_type)
@@ -443,7 +457,7 @@ def prepare(d, tf, sym, st, sl_type="2k", vol_status="MID"):
             
     return max(out, key=lambda x: x["score"]) if out else None
 
-def normal(d, tf, sym, st, sl_type="2k", vol_status="MID"):
+def normal(d, tf, sym, st, sl_type="2k"):
     if d is None or len(d) < 210: return
     p = d.c.iloc[-1]
     e20s, e60s, e120s = ema(d.c, 20), ema(d.c, 60), ema(d.c, 120)
@@ -461,21 +475,12 @@ def normal(d, tf, sym, st, sl_type="2k", vol_status="MID"):
         if (side == "LONG" and h4_bias == -1) or (side == "SHORT" and h4_bias == 1): return
         if (side == "LONG" and bs < 0) or (side == "SHORT" and bs > 0): return
         if sl == p or tp == p: return
-        
-        if typ == "BREAKOUT" and vol_status == "LOW":
-            return
-
         rr = (tp - p) / (p - sl) if side == "LONG" else (p - tp) / (sl - p)
         if rr <= 0: return
         v = (5 if vr >= 5 else 15 if vr >= 4 else 25 if vr >= 2.5 else 30 if vr >= 1.5 else 15 if vr >= 1.0 else 5) if "TREND" in typ else (30 if 2 <= vr < 2.5 else 25 if 2.5 <= vr < 3 else 15 if vr >= 3 else 20 if vr >= 1.5 else 10 if vr >= 1.2 else 0)
         s = v + (25 if body >= .6 else 12 if body >= .45 else 0) + (20 if a > aa * 1.05 else 0) + (6 if bs == 0 else min(max(bs if side == "LONG" else -bs, 0), 15))
         if (side == "LONG" and p > e20) or (side == "SHORT" and p < e20): s += 10
         
-        if vol_status == "LOW" and "TREND" in typ:
-            s += 5
-        elif vol_status == "HIGH" and "TREND" in typ:
-            s -= 2
-            
         if rr >= need_rr and s >= TF[tf][2]:
             out.append({"sym": sym, "tf": tf, "dir": side, "type": typ, "score": int(s), "entry": p, "sl": sl, "tp": tp, "rr": rr, "vr": vr})
 
@@ -529,8 +534,8 @@ def normal(d, tf, sym, st, sl_type="2k", vol_status="MID"):
 
     return max(out, key=lambda x: x["score"]) if out else None
 
-def signal(d, tf, sym, st, sl_type="2k", vol_status="MID"):
-    p, n = prepare(d, tf, sym, st, sl_type, vol_status), normal(d, tf, sym, st, sl_type, vol_status)
+def signal(d, tf, sym, st, sl_type="2k"):
+    p, n = prepare(d, tf, sym, st, sl_type), normal(d, tf, sym, st, sl_type)
     if p and n: return p if p["score"] >= n["score"] else n
     return p or n
 
@@ -601,6 +606,7 @@ def scan():
     ss = coins()
     if not ss: save_state(st); return
 
+    btc_dir = get_btc_direction()
     vol_status = get_btc_vol_status()
 
     for tf, (bar, n, _, _) in TF.items():
@@ -612,7 +618,7 @@ def scan():
                 dd = candles(sym, bar, n)
                 
                 # 1. 实盘系统：纯两K
-                s_live = signal(dd, tf, sym, st, sl_type="2k", vol_status="MID")
+                s_live = signal(dd, tf, sym, st, sl_type="2k")
                 if s_live:
                     if not (too_soon(st, s_live["sym"], tf, s_live["dir"], s_live["type"], dd, DEDUP_BARS) or any(lv.get("sym")==s_live["sym"] and lv.get("tf")==tf for lv in st.get("live", []))):
                         key = sdk(s_live["sym"], tf, s_live["dir"], s_live["type"])
@@ -620,31 +626,37 @@ def scan():
                             s_live["sent_ts"] = int(dd.ts.iloc[-1])
                             hits.append(s_live)
 
-                # 2. 影子系统A：两K + 波动雷达打分版
-                s_shadow = signal(dd, tf, sym, st, sl_type="2k", vol_status=vol_status)
+                # 2. 影子系统A：大盘方向过滤版
+                s_shadow = signal(dd, tf, sym, st, sl_type="2k")
                 if s_shadow:
-                    s_key = sdk(s_shadow["sym"], tf, s_shadow["dir"], s_shadow["type"])
-                    shadow_already_live = any(x.get("sym")==s_shadow["sym"] and x.get("tf")==tf for x in st.get("shadow", []))
-                    shadow_cool_ok = True
-                    if s_key in st.get("shadow_cool", {}) and bars_since(dd, int(st["shadow_cool"][s_key])) < COOL_BARS:
-                        shadow_cool_ok = False
-                        
-                    if not shadow_already_live and shadow_cool_ok:
-                        s_shadow["sent_ts"] = int(dd.ts.iloc[-1])
-                        rec_shadow(st, sym, tf, s_shadow["dir"], s_shadow["type"], s_shadow["entry"], s_shadow["sl"], s_shadow["tp"], ["两K波动雷达版"], dd, s_shadow["score"])
+                    # 检查大盘方向是否匹配
+                    dir_match = False
+                    if btc_dir == "LONG" and s_shadow["dir"] == "LONG": dir_match = True
+                    if btc_dir == "SHORT" and s_shadow["dir"] == "SHORT": dir_match = True
+                    
+                    if dir_match:
+                        s_key = sdk(s_shadow["sym"], tf, s_shadow["dir"], s_shadow["type"])
+                        shadow_already_live = any(x.get("sym")==s_shadow["sym"] and x.get("tf")==tf for x in st.get("shadow", []))
+                        shadow_cool_ok = True
+                        if s_key in st.get("shadow_cool", {}) and bars_since(dd, int(st["shadow_cool"][s_key])) < COOL_BARS:
+                            shadow_cool_ok = False
+                            
+                        if not shadow_already_live and shadow_cool_ok:
+                            s_shadow["sent_ts"] = int(dd.ts.iloc[-1])
+                            rec_shadow(st, sym, tf, s_shadow["dir"], s_shadow["type"], s_shadow["entry"], s_shadow["sl"], s_shadow["tp"], ["大盘方向过滤版"], dd, s_shadow["score"])
 
-                # 3. 影子系统B：两K + 低波直接一票否决版
-                s_shadow_strict = signal(dd, tf, sym, st, sl_type="2k", vol_status="MID")
-                if s_shadow_strict and vol_status != "LOW":
-                    s_key_strict = sdk(s_shadow_strict["sym"], tf, s_shadow_strict["dir"], s_shadow_strict["type"])
-                    shadow_strict_already_live = any(x.get("sym")==s_shadow_strict["sym"] and x.get("tf")==tf for x in st.get("shadow", []))
-                    shadow_strict_cool_ok = True
-                    if s_key_strict in st.get("shadow_cool", {}) and bars_since(dd, int(st["shadow_cool"][s_key_strict])) < COOL_BARS:
-                        shadow_strict_cool_ok = False
+                # 3. 影子系统B：低波禁发版
+                s_shadow_vol = signal(dd, tf, sym, st, sl_type="2k")
+                if s_shadow_vol and vol_status != "LOW":
+                    s_key_vol = sdk(s_shadow_vol["sym"], tf, s_shadow_vol["dir"], s_shadow_vol["type"])
+                    shadow_vol_already_live = any(x.get("sym")==s_shadow_vol["sym"] and x.get("tf")==tf for x in st.get("shadow", []))
+                    shadow_vol_cool_ok = True
+                    if s_key_vol in st.get("shadow_cool", {}) and bars_since(dd, int(st["shadow_cool"][s_key_vol])) < COOL_BARS:
+                        shadow_vol_cool_ok = False
                         
-                    if not shadow_strict_already_live and shadow_strict_cool_ok:
-                        s_shadow_strict["sent_ts"] = int(dd.ts.iloc[-1])
-                        rec_shadow(st, sym, tf, s_shadow_strict["dir"], s_shadow_strict["type"], s_shadow_strict["entry"], s_shadow_strict["sl"], s_shadow_strict["tp"], ["低波禁发版"], dd, s_shadow_strict["score"])
+                    if not shadow_vol_already_live and shadow_vol_cool_ok:
+                        s_shadow_vol["sent_ts"] = int(dd.ts.iloc[-1])
+                        rec_shadow(st, sym, tf, s_shadow_vol["dir"], s_shadow_vol["type"], s_shadow_vol["entry"], s_shadow_vol["sl"], s_shadow_vol["tp"], ["低波禁发版"], dd, s_shadow_vol["score"])
 
             except Exception as e: log(f"[SCAN] {sym} {tf} {type(e).__name__} {e}")
         
