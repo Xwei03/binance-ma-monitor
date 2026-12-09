@@ -166,22 +166,47 @@ def btc(bar):
     btc_cache[bar] = v
     return v
 
+# 高精度大盘方向过滤
 def get_btc_direction():
     try:
         d4 = candles("BTC-USDT-SWAP", "4H", 100)
-        if d4 is None or len(d4) < 60: return "MID"
+        if d4 is None or len(d4) < 60:
+            return "MID"
+        
         p = d4.c.iloc[-1]
-        e20 = ema(d4.c, 20).iloc[-1]
-        e60 = ema(d4.c, 60).iloc[-1]
+        e20s = ema(d4.c, 20)
+        e60s = ema(d4.c, 60)
+        e20 = e20s.iloc[-1]
+        e60 = e60s.iloc[-1]
         a = atr(d4).iloc[-1]
-        if pd.isna(a) or a <= 0: return "MID"
+        
+        if pd.isna(a) or a <= 0:
+            return "MID"
         
         diff = abs(e20 - e60)
-        if e20 > e60 and p > e20 and diff > 0.3 * a:
+        slope20 = e20 - e20s.iloc[-4]
+        slope60 = e60 - e60s.iloc[-7]
+        
+        long_cond = (
+            p > e20 and 
+            e20 > e60 and 
+            (diff > 0.22 * a or slope20 > 0.12 * a) and
+            slope60 >= -0.05 * a
+        )
+        
+        short_cond = (
+            p < e20 and 
+            e20 < e60 and 
+            (diff > 0.22 * a or slope20 < -0.12 * a) and
+            slope60 <= 0.05 * a
+        )
+        
+        if long_cond:
             return "LONG"
-        elif e20 < e60 and p < e20 and diff > 0.3 * a:
+        elif short_cond:
             return "SHORT"
         return "MID"
+        
     except Exception:
         return "MID"
 
@@ -227,6 +252,18 @@ def save_state(st):
     os.replace(STATE + ".tmp", STATE)
 
 def sdk(sym, tf, side, typ): return f"{sym}|{tf}|{side}|{typ}"
+
+# 精确判断影子单是否已存在
+def shadow_exists(st, sym, tf, side=None, reason=None):
+    for x in st.get("shadow", []):
+        if x.get("sym") != sym or x.get("tf") != tf:
+            continue
+        if side and x.get("dir") != side:
+            continue
+        if reason and reason not in x.get("reasons", []):
+            continue
+        return True
+    return False
 
 def too_soon(st, sym, tf, side, typ, d, bars):
     raw = st.get("cool", {}).get(sdk(sym, tf, side, typ)) or st.get("sent", {}).get(sdk(sym, tf, side, typ))
@@ -617,46 +654,31 @@ def scan():
             try:
                 dd = candles(sym, bar, n)
                 
-                # 1. 实盘系统：纯两K
-                s_live = signal(dd, tf, sym, st, sl_type="2k")
-                if s_live:
-                    if not (too_soon(st, s_live["sym"], tf, s_live["dir"], s_live["type"], dd, DEDUP_BARS) or any(lv.get("sym")==s_live["sym"] and lv.get("tf")==tf for lv in st.get("live", []))):
-                        key = sdk(s_live["sym"], tf, s_live["dir"], s_live["type"])
-                        if not (key in st.get("cool", {}) and bars_since(dd, int(st["cool"][key])) < COOL_BARS):
-                            s_live["sent_ts"] = int(dd.ts.iloc[-1])
-                            hits.append(s_live)
+                # 信号只算一次
+                s = signal(dd, tf, sym, st, sl_type="2k")
+                if not s:
+                    continue
+                
+                # 1. 实盘系统
+                if not (too_soon(st, s["sym"], tf, s["dir"], s["type"], dd, DEDUP_BARS) or any(lv.get("sym")==s["sym"] and lv.get("tf")==tf for lv in st.get("live", []))):
+                    key = sdk(s["sym"], tf, s["dir"], s["type"])
+                    if not (key in st.get("cool", {}) and bars_since(dd, int(st["cool"][key])) < COOL_BARS):
+                        s["sent_ts"] = int(dd.ts.iloc[-1])
+                        hits.append(s)
 
                 # 2. 影子系统A：大盘方向过滤版
-                s_shadow = signal(dd, tf, sym, st, sl_type="2k")
-                if s_shadow:
-                    # 检查大盘方向是否匹配
-                    dir_match = False
-                    if btc_dir == "LONG" and s_shadow["dir"] == "LONG": dir_match = True
-                    if btc_dir == "SHORT" and s_shadow["dir"] == "SHORT": dir_match = True
-                    
-                    if dir_match:
-                        s_key = sdk(s_shadow["sym"], tf, s_shadow["dir"], s_shadow["type"])
-                        shadow_already_live = any(x.get("sym")==s_shadow["sym"] and x.get("tf")==tf for x in st.get("shadow", []))
-                        shadow_cool_ok = True
-                        if s_key in st.get("shadow_cool", {}) and bars_since(dd, int(st["shadow_cool"][s_key])) < COOL_BARS:
-                            shadow_cool_ok = False
-                            
-                        if not shadow_already_live and shadow_cool_ok:
-                            s_shadow["sent_ts"] = int(dd.ts.iloc[-1])
-                            rec_shadow(st, sym, tf, s_shadow["dir"], s_shadow["type"], s_shadow["entry"], s_shadow["sl"], s_shadow["tp"], ["大盘方向过滤版"], dd, s_shadow["score"])
+                dir_match = False
+                if btc_dir == "LONG" and s["dir"] == "LONG": dir_match = True
+                if btc_dir == "SHORT" and s["dir"] == "SHORT": dir_match = True
+                
+                if dir_match:
+                    if not shadow_exists(st, sym, tf, side=s["dir"], reason="大盘方向过滤版"):
+                        rec_shadow(st, sym, tf, s["dir"], s["type"], s["entry"], s["sl"], s["tp"], ["大盘方向过滤版"], dd, s["score"])
 
                 # 3. 影子系统B：低波禁发版
-                s_shadow_vol = signal(dd, tf, sym, st, sl_type="2k")
-                if s_shadow_vol and vol_status != "LOW":
-                    s_key_vol = sdk(s_shadow_vol["sym"], tf, s_shadow_vol["dir"], s_shadow_vol["type"])
-                    shadow_vol_already_live = any(x.get("sym")==s_shadow_vol["sym"] and x.get("tf")==tf for x in st.get("shadow", []))
-                    shadow_vol_cool_ok = True
-                    if s_key_vol in st.get("shadow_cool", {}) and bars_since(dd, int(st["shadow_cool"][s_key_vol])) < COOL_BARS:
-                        shadow_vol_cool_ok = False
-                        
-                    if not shadow_vol_already_live and shadow_vol_cool_ok:
-                        s_shadow_vol["sent_ts"] = int(dd.ts.iloc[-1])
-                        rec_shadow(st, sym, tf, s_shadow_vol["dir"], s_shadow_vol["type"], s_shadow_vol["entry"], s_shadow_vol["sl"], s_shadow_vol["tp"], ["低波禁发版"], dd, s_shadow_vol["score"])
+                if vol_status != "LOW":
+                    if not shadow_exists(st, sym, tf, side=s["dir"], reason="低波禁发版"):
+                        rec_shadow(st, sym, tf, s["dir"], s["type"], s["entry"], s["sl"], s["tp"], ["低波禁发版"], dd, s["score"])
 
             except Exception as e: log(f"[SCAN] {sym} {tf} {type(e).__name__} {e}")
         
