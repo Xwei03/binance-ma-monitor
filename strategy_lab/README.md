@@ -1,31 +1,53 @@
-# Strategy Lab (isolated branch)
+# Strategy Lab — isolated Binance real-market research
 
-This is an experimental research area. It is intentionally separate from the production monitor.
+This research system runs from the `strategy-lab` branch. The workflow definition is on `main`, but its checkout explicitly targets `strategy-lab`.
 
-## Safety boundary
-- Branch: `strategy-lab`
-- No edits to `monitor.py`, `monitor.yml`, the production state file, or Feishu settings.
-- No Feishu webhook, no messages, no exchange account, no orders.
-- No scheduled workflow. The workflow is manual-only.
-- Production remains on `main`; this branch is not merged.
+## Production safety boundary
 
-## First test
-The initial run uses deterministic synthetic OHLCV data to verify that indicator calculations, signal generation, next-candle entries, conservative same-candle stop handling, fees, slippage, and report generation work. **Synthetic performance is not evidence of a trading edge.**
+- Production remains on `main`; this lab is never merged automatically.
+- Do not modify `monitor.py`, the production `monitor.yml`, `bus_state.json`, production caches, or Feishu settings.
+- No Feishu webhook, no messages, no exchange account, and no orders.
+- The lab uses public Binance market data only.
+- The formal monitor continues to use its existing external alarm/manual trigger at the hour. The lab is scheduled separately and must not alter that schedule.
 
-Three candidates:
-1. A — simple 20-candle breakout baseline.
-2. B — breakout + relative-volume confirmation + completed 4h trend alignment.
-3. C — volatility-compression early-watch candidate near a 20-candle range edge, aligned with trend. C is a watchlist alert, not a market entry recommendation.
+## Universe
 
-## Historical test data
-Put verified CSV files in `strategy_lab/data/` with columns:
-`timestamp,open,high,low,close,volume`.
-Timestamps are parsed as UTC. Use closed candles only. Include the symbol, timeframe and source in the filename/metadata when reporting results. Do not mix symbols/timeframes in one CSV.
+- All Binance USD-M USDT perpetual contracts, excluding dated contracts.
+- Eligible only when the rolling 24-hour ticker quote turnover field `q` is at least 10,000,000 USDT.
+- Missing ticker responses are reported as an incomplete universe; they are never silently treated as zero volume or as a complete scan.
 
-Before drawing conclusions, use a chronological train/validation/test split, compare the same periods and symbols, include realistic fees/slippage, inspect individual signal candles, and run a lookahead-bias check. A successful synthetic run does not satisfy these steps.
+## Data collection
 
-## Run
-```bash
-pip install -r strategy_lab/requirements.txt
-python strategy_lab/run_tests.py
-```
+- Historical 15m OHLCV: Binance public USD-M Futures archive at `data.binance.vision`, monthly ZIPs with SHA-256 checksum verification.
+- Recent complete UTC days: daily archive ZIPs, retried until published.
+- Latest candle: Binance USD-M market WebSocket `@kline_15m`; only events with `k.x == true` are accepted.
+- Every run starts before the target candle close and evaluates after the close plus five minutes.
+- 1h, 4h and 1d bars are aggregated from closed 15m bars. No unfinished higher-timeframe candle is used.
+- Per-symbol history, live updates, missing bars and coverage are kept separate; symbols are never concatenated into one price series.
+- The current eligible universe is applied to historical data. This creates survivorship bias and must be stated when interpreting results.
+
+## Schedule
+
+The lab listens ahead of the candle close and tests at UTC minutes `:05`, `:20`, `:35`, and `:50`.
+- Every slot: 15m.
+- UTC `:05` slot: also 1h.
+- Every fourth UTC hour at `:05`: also 4h.
+- UTC 00:05: also 1d.
+
+GitHub Actions may delay scheduled jobs. If a run starts outside its safe pre-close window or misses the closed event, it must report incomplete data rather than substitute an unfinished candle.
+
+## Strategy candidates
+
+1. A — 20-candle breakout baseline.
+2. B — breakout + relative-volume confirmation + completed higher-timeframe trend alignment.
+3. C — volatility-compression early-watch candidate near a 20-candle range edge, aligned with trend. Treat this as an experimental candidate, not a live entry recommendation.
+
+Backtests use next-candle open entries, ATR 1.5 stop, ATR 2.5 target, maximum 24 bars, 0.05% fee per side and 0.02% slippage per side. If stop and target are both touched in one candle, stop is assumed first.
+
+## Reports and interpretation
+
+Artifacts include the eligible universe, collection coverage, per-symbol results, and aggregate A/B/C comparisons for each due timeframe. A run with missing ticker, insufficient history or missing target candles is marked incomplete and must not be treated as a full-market result.
+
+Synthetic data is disabled by default. It can be used only with the explicit `--allow-synthetic` option for software smoke tests, never for strategy-performance claims.
+
+Before any strategy change is considered, inspect the actual candles around the individual signals, not just the aggregate win rate. Compare the same symbols and sample windows, account for fees/slippage, and use chronological out-of-sample validation.
