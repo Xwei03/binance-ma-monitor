@@ -2,6 +2,7 @@
 """Isolated 15m/1h/4h/1d strategy research harness."""
 from __future__ import annotations
 import json
+import argparse
 from pathlib import Path
 import numpy as np
 import pandas as pd
@@ -128,6 +129,15 @@ def backtest(x, pair):
       "time_exit_count":sum(t[1]=="time" for t in trades)}
 
 def main():
+    parser=argparse.ArgumentParser()
+    parser.add_argument("--timeframes",default="15m,1h,4h,1d",help="Comma-separated timeframes to backtest")
+    args=parser.parse_args()
+    selected=[v.strip() for v in args.timeframes.split(",") if v.strip()]
+    unknown=set(selected)-set(RULES)
+    if unknown:
+        raise ValueError("Unknown timeframes: "+",".join(sorted(unknown)))
+    if not selected:
+        raise ValueError("At least one timeframe must be selected.")
     OUT.mkdir(parents=True,exist_ok=True)
     base,mode=load_base()
     frames={tf:aggregate(base,rule) for tf,rule in RULES.items()}
@@ -136,11 +146,13 @@ def main():
       "warning":"Synthetic results are software smoke tests only, not evidence of a trading edge. Historical CSV must be verified and tested out-of-sample.",
       "assumptions":{"fee_per_side":FEE,"slippage_per_side":SLIPPAGE,"stop_atr":1.5,"target_atr":2.5,"max_hold_bars":HOLD_BARS,
       "timestamp_semantics":"CSV timestamp is UTC candle OPEN time; higher-timeframe bars are available only after close."}}
-    for tf,d in frames.items():
+    for tf in selected:
+        d=frames[tf]
         higher={h:frames[h] for h in higher_map[tf]}
         x=enrich(d,higher)
         report["timeframes"][tf]={"candles":len(x),"start":str(x.timestamp.iloc[0]),"end":str(x.timestamp.iloc[-1]),
           "variants":{k:backtest(x,v) for k,v in signals(x,higher_map[tf]).items()}}
+    report["selected_timeframes"]=selected
     report["multi_timeframe_note"]="15m signals use completed 1h/4h/1d trend filters; 1h uses completed 4h/1d; 4h uses completed 1d; 1d is standalone."
     (OUT/"strategy_lab_report.json").write_text(json.dumps(report,ensure_ascii=False,indent=2),encoding="utf-8")
     print(json.dumps(report,ensure_ascii=False,indent=2))
