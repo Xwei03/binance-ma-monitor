@@ -193,4 +193,7 @@ def main():
     (OUT/"strategy_lab_report.json").write_text(json.dumps(report,ensure_ascii=False,indent=2),encoding="utf-8")
     print(json.dumps({"mode":mode,"symbols_tested":len(bases),"timeframes":{k:v["symbols_tested"] for k,v in per_tf.items()},
       "skipped_symbols":len(skipped),"report":"strategy_lab/results/strategy_lab_report.json"},ensure_ascii=False))
+    for tf, tf_result in per_tf.items():
+        for name, result in tf_result["variants"].items():
+            print(f"SUMMARY {tf} {name}: {json.dumps(result['summary'], ensure_ascii=False)}")
 if __name__=="__main__": main()
