@@ -36,6 +36,10 @@ jobs:
         id: discover
         run: python strategy_lab/binance_data.py discover
 
+      - name: Identify current UTC cache hour
+        id: cache-clock
+        run: echo "hour=$(date -u +%Y%m%d%H)" >> "$GITHUB_OUTPUT"
+
       - name: Restore historical market data cache
         id: history-cache
         uses: actions/cache/restore@v4
@@ -44,6 +48,15 @@ jobs:
           key: strategy-lab-history-v1-\${{ hashFiles('strategy_lab/universe.txt') }}
           restore-keys: |
             strategy-lab-history-v1-
+
+      - name: Restore recent daily archive cache
+        id: daily-cache
+        uses: actions/cache/restore@v4
+        with:
+          path: strategy_lab/daily_archive
+          key: strategy-lab-daily-v1-${{ steps.cache-clock.outputs.hour }}
+          restore-keys: |
+            strategy-lab-daily-v1-
 
       - name: Restore recent live candle cache
         id: live-cache
@@ -102,6 +115,13 @@ jobs:
         with:
           path: strategy_lab/history
           key: strategy-lab-history-v1-\${{ hashFiles('strategy_lab/universe.txt') }}
+
+      - name: Save recent daily archive cache once per UTC hour
+        if: always() && steps.collect.outcome == 'success' && steps.daily-cache.outputs.cache-hit != 'true'
+        uses: actions/cache/save@v4
+        with:
+          path: strategy_lab/daily_archive
+          key: strategy-lab-daily-v1-${{ steps.cache-clock.outputs.hour }}
 
       - name: Run A/B/C on each eligible symbol and due timeframe
         id: backtest
