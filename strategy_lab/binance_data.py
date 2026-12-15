@@ -36,7 +36,7 @@ OUT = Path("strategy_lab/results")
 def utc_now():
     return datetime.now(timezone.utc)
 
-def get_bytes(url, timeout=25):
+def get_bytes(url, timeout=12):
     req = Request(url, headers={"User-Agent":"strategy-lab-readonly/1.0"})
     with urlopen(req, timeout=timeout) as response:
         return response.read()
