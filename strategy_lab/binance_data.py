@@ -440,6 +440,11 @@ def collect(target_close_ms):
             daily_futures = [daily_pool.submit(fetch_recent_daily_archives, s) for s in symbols]
             daily_results = {s:f.result() for s,f in zip(symbols,daily_futures)}
         ws_results = [f.result() for f in concurrent.futures.as_completed(ws_futures)]
+    # Do not query the fallback endpoint until the target bar has been closed
+    # for five full minutes, matching the strategy evaluation rule.
+    target_run_time = target_close_ms / 1000 + 300
+    if time.time() < target_run_time:
+        time.sleep(target_run_time - time.time())
     # If the scheduled run started late or a WebSocket batch missed a symbol,
     # recover only the exact closed target candle via Binance REST. A 451/403
     # or any timestamp mismatch is recorded as missing; no proxy/bypass is used.
@@ -530,10 +535,7 @@ def collect(target_close_ms):
             }
         else:
             symbol_coverage[symbol] = {"bars":0,"target_bar_present":False}
-    # Wait until five minutes after the target close before strategy evaluation.
-    target_run_time = target_close_ms/1000 + 300
-    if time.time() < target_run_time:
-        time.sleep(target_run_time-time.time())
+    # Strategy evaluation starts only after the exact target candle has aged five minutes.
     missing_target = sorted(s for s,v in symbol_coverage.items() if not v.get("target_bar_present"))
     insufficient_history = sorted(s for s,v in symbol_coverage.items() if v.get("bars",0) < 500)
     symbols_with_gaps = sorted(s for s,v in symbol_coverage.items() if v.get("gap_count",0) > 0)
