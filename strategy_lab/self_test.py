@@ -40,7 +40,7 @@ def main():
     assert abs(by_open.loc[ts[7], "1h_ema20"] - expected_second_ema) < 1e-10
     # A ninth 15m bar is only a partial third hour and must not create a 1h candle.
     assert len(hourly) == 2
-    assert by_open.loc[ts[8], "1h_ema20"] == close[7]
+    assert abs(by_open.loc[ts[8], "1h_ema20"] - expected_second_ema) < 1e-10
 
     print("SELF-TEST PASS: 15m/1h candle boundaries and completed-higher-timeframe alignment.")
 
