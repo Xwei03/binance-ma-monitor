@@ -45,7 +45,7 @@ jobs:
         uses: actions/cache/restore@v4
         with:
           path: strategy_lab/history
-          key: strategy-lab-history-v1-\${{ hashFiles('strategy_lab/universe.txt') }}
+          key: strategy-lab-history-v1-${{ hashFiles('strategy_lab/universe.txt') }}
           restore-keys: |
             strategy-lab-history-v1-
 
@@ -63,7 +63,7 @@ jobs:
         uses: actions/cache/restore@v4
         with:
           path: strategy_lab/live
-          key: strategy-lab-live-v1-\${{ github.run_id }}
+          key: strategy-lab-live-v1-${{ github.run_id }}
           restore-keys: |
             strategy-lab-live-v1-
 
@@ -102,19 +102,19 @@ jobs:
           print(f"target_close_utc={close.isoformat()}")
           PY
         env:
-          GITHUB_EVENT_NAME: \${{ github.event_name }}
+          GITHUB_EVENT_NAME: ${{ github.event_name }}
 
       - name: Collect verified closed Binance candles and wait until close plus five minutes
         id: collect
         run: |
-          python strategy_lab/binance_data.py collect --target-close-ms "\${{ steps.target.outputs.target_close_ms }}"
+          python strategy_lab/binance_data.py collect --target-close-ms "${{ steps.target.outputs.target_close_ms }}"
 
       - name: Save historical cache when the eligible universe changes
         if: always() && steps.discover.outcome == 'success' && steps.history-cache.outputs.cache-hit != 'true'
         uses: actions/cache/save@v4
         with:
           path: strategy_lab/history
-          key: strategy-lab-history-v1-\${{ hashFiles('strategy_lab/universe.txt') }}
+          key: strategy-lab-history-v1-${{ hashFiles('strategy_lab/universe.txt') }}
 
       - name: Save recent daily archive cache once per UTC hour
         if: always() && steps.collect.outcome == 'success' && steps.daily-cache.outputs.cache-hit != 'true'
@@ -127,14 +127,14 @@ jobs:
         id: backtest
         if: steps.collect.outcome == 'success'
         run: |
-          python strategy_lab/run_tests.py --timeframes "\${{ steps.target.outputs.timeframes }}"
+          python strategy_lab/run_tests.py --timeframes "${{ steps.target.outputs.timeframes }}"
 
       - name: Save rolling live candle cache
         if: always() && steps.collect.outcome == 'success'
         uses: actions/cache/save@v4
         with:
           path: strategy_lab/live
-          key: strategy-lab-live-v1-\${{ github.run_id }}
+          key: strategy-lab-live-v1-${{ github.run_id }}
 
       - name: Mark incomplete data as an incomplete run
         if: always() && steps.backtest.outcome == 'success'
@@ -158,7 +158,7 @@ jobs:
         if: always()
         uses: actions/upload-artifact@v4
         with:
-          name: strategy-lab-real-\${{ github.run_id }}
+          name: strategy-lab-real-${{ github.run_id }}
           path: |
             strategy_lab/results/strategy_lab_report.json
             strategy_lab/results/collection_report.json
