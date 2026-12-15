@@ -297,6 +297,7 @@ def collect(target_close_ms):
     if time.time() < target_run_time:
         time.sleep(target_run_time-time.time())
     missing_target = sorted(s for s,v in symbol_coverage.items() if not v.get("target_bar_present"))
+    insufficient_history = sorted(s for s,v in symbol_coverage.items() if v.get("bars",0) < 500)
     report = {
         "started_at":None,"finished_at":utc_now().isoformat(),
         "universe_source":"Binance USD-M USDT perpetuals; rolling 24h ticker quote volume q",
@@ -306,9 +307,10 @@ def collect(target_close_ms):
         "history_months_requested":MONTHS,"history_results":history_results,
         "daily_archive_results":daily_results,"websocket_batches":ws_results,
         "symbol_coverage":symbol_coverage,"missing_target_symbols":missing_target,
+        "insufficient_history_symbols":insufficient_history,
         "ticker_universe_incomplete":bool(universe.get("universe_incomplete")),
         "universe_ticker_missing":universe.get("ticker_missing",[]),
-        "complete":not missing_target and not universe.get("universe_incomplete"),
+        "complete":not missing_target and not insufficient_history and not universe.get("universe_incomplete"),
         "limitations":[
             "Historical universe is selected using the current rolling-24h volume filter; historical survivorship bias is present.",
             "Only closed 15m bars are used. 1h/4h/1d bars are aggregated from closed 15m bars.",
