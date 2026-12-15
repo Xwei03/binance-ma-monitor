@@ -141,6 +141,12 @@ def backtest(x,pair):
           "signal_candle":{"open":float(x.open.iloc[i]),"high":float(x.high.iloc[i]),"low":float(x.low.iloc[i]),"close":float(x.close.iloc[i]),"volume":float(x.volume.iloc[i])},
           "prior_range":{"high":None if pd.isna(x.prior_high.iloc[i]) else float(x.prior_high.iloc[i]),"low":None if pd.isna(x.prior_low.iloc[i]) else float(x.prior_low.iloc[i])},
           "atr":atr,"relative_volume":None if pd.isna(x.vol_ratio.iloc[i]) else float(x.vol_ratio.iloc[i]),
+          "indicator_context":{
+            col:float(x[col].iloc[i]) for col in x.columns
+            if (col in ("ema20","ema50","bb_width","bb_rank","vol_ratio")
+                or col.endswith("_ema20") or col.endswith("_ema50"))
+            and pd.notna(x[col].iloc[i])
+          },
           "entry_time":x.timestamp.iloc[entry_bar].isoformat(),
           "entry_candle":{"open":float(x.open.iloc[entry_bar]),"high":float(x.high.iloc[entry_bar]),"low":float(x.low.iloc[entry_bar]),"close":float(x.close.iloc[entry_bar])},
           "entry_price_with_slippage":round(entry,12),"stop":round(stop,12),"target":round(target,12),
