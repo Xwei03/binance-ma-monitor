@@ -1,0 +1,43 @@
+name: Binance USD-M Daily Kline WebSocket Check
+
+on:
+  schedule:
+    - cron: '17 0 * * *'
+  workflow_dispatch:
+
+concurrency:
+  group: binance-usdm-daily-ws-check
+  cancel-in-progress: false
+
+permissions:
+  contents: read
+
+jobs:
+  daily-check:
+    runs-on: ubuntu-latest
+    timeout-minutes: 8
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+
+      - name: Install WebSocket client
+        run: python -m pip install --disable-pip-version-check websocket-client
+
+      - name: Discover USD-M USDT perpetuals and check the new UTC daily kline
+        env:
+          BINANCE_KLINE_INTERVALS: "1d"
+        run: python binance_ws_hourly_test.py
+
+      - name: Upload daily coverage report
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: binance-usdm-daily-ws-report-${{ github.run_id }}
+          path: binance_ws_hourly_report.json
+          if-no-files-found: warn
+          retention-days: 30
