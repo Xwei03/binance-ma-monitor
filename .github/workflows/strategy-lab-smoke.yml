@@ -1,18 +1,19 @@
 name: Strategy Lab - Binance Real Market Tests
 
 on:
-  push:
-    branches: [main]
-    paths:
-      - '.github/workflows/strategy-lab-smoke.yml'
   schedule:
-    # Start listening ten minutes before each 15m close.
-    # The collector waits for the closed candle, then waits until close + 5m to test.
-    - cron: '5,20,35,50 * * * *'
+    # Listen 10 minutes before each target close; strategy runs at close + 5m.
+    # Separate entries preserve the intended target even when a scheduled run is delayed.
+    - cron: '50 * * * *' # target next hour 00:00 close -> test at :05
+    - cron: '5 * * * *'  # target :15 close -> test at :20
+    - cron: '20 * * * *' # target :30 close -> test at :35
+    - cron: '35 * * * *' # target :45 close -> test at :50
   workflow_dispatch:
 
+# Each scheduled slot gets its own runner. Do not let GitHub replace pending
+# runs in a shared concurrency group; each run has isolated workspace/cache writes.
 concurrency:
-  group: strategy-lab-market-data
+  group: strategy-lab-market-data-${{ github.run_id }}
   cancel-in-progress: false
 
 permissions:
@@ -60,6 +61,7 @@ jobs:
       - name: Restore historical market data cache
         id: history-cache
         uses: actions/cache/restore@v4
+        continue-on-error: true
         with:
           path: strategy_lab/history
           key: strategy-lab-history-v1-${{ steps.cache-clock.outputs.month }}-${{ steps.cache-clock.outputs.history_refresh }}-${{ hashFiles('strategy_lab/universe.txt') }}
@@ -69,6 +71,7 @@ jobs:
       - name: Restore recent daily archive cache
         id: daily-cache
         uses: actions/cache/restore@v4
+        continue-on-error: true
         with:
           path: strategy_lab/daily_archive
           key: strategy-lab-daily-v1-${{ steps.cache-clock.outputs.hour }}
@@ -92,21 +95,23 @@ jobs:
           import os
           from datetime import datetime, timedelta, timezone
           now = datetime.now(timezone.utc).replace(second=0, microsecond=0)
-          if os.environ.get("GITHUB_EVENT_NAME") in ("workflow_dispatch", "push"):
+          if os.environ.get("GITHUB_EVENT_NAME") == "workflow_dispatch":
               minute = (now.minute // 15 + 1) * 15
               close = now.replace(minute=0) + timedelta(minutes=minute)
           else:
-              m = now.minute
-              if 5 <= m <= 12:
+              schedule = os.environ.get("GITHUB_EVENT_SCHEDULE", "")
+              if schedule == "50 * * * *":
+                  close = now.replace(minute=0) + (timedelta(hours=1) if now.minute >= 50 else timedelta(0))
+              elif schedule == "5 * * * *":
                   close = now.replace(minute=15)
-              elif 20 <= m <= 27:
+              elif schedule == "20 * * * *":
                   close = now.replace(minute=30)
-              elif 35 <= m <= 42:
+              elif schedule == "35 * * * *":
                   close = now.replace(minute=45)
-              elif 50 <= m <= 57:
-                  close = now.replace(minute=0) + timedelta(hours=1)
               else:
-                  raise SystemExit(f"Scheduled run arrived outside its safe pre-close window: {now.isoformat()}")
+                  raise SystemExit(f"Unknown schedule entry {schedule!r}; refusing to guess a candle.")
+              # A delayed run still targets its own scheduled candle; the collector
+              # will use the verified REST fallback if its WebSocket subscription was late.
           tf = ["15m"]
           if close.minute == 0:
               tf.append("1h")
@@ -120,8 +125,9 @@ jobs:
           PY
         env:
           GITHUB_EVENT_NAME: ${{ github.event_name }}
+          GITHUB_EVENT_SCHEDULE: ${{ github.event.schedule }}
 
-      - name: Collect verified closed Binance candles and wait until close plus five minutes
+      - name: Collect verified closed Binance candles; evaluate at target close plus five minutes
         id: collect
         run: |
           python strategy_lab/binance_data.py collect --target-close-ms "${{ steps.target.outputs.target_close_ms }}"
