@@ -391,6 +391,40 @@ def listen_batch(batch_id, symbols, target_close_ms):
     missing = sorted(set(expected) - set(received))
     return {"batch":batch_id,"received":received,"missing":[expected[s] for s in missing],"errors":errors}
 
+def fetch_rest_target_bar(symbol, target_close_ms):
+    """Fetch exactly one already-closed 15m candle; never accept a neighboring bar."""
+    target_open_ms = target_close_ms - 15 * 60 * 1000
+    url = (
+        "https://fapi.binance.com/fapi/v1/klines"
+        f"?symbol={symbol}&interval=15m&startTime={target_open_ms}"
+        f"&endTime={target_close_ms - 1}&limit=1"
+    )
+    errors = []
+    for attempt in range(1, 4):
+        try:
+            rows = json.loads(get_bytes(url, timeout=8))
+            if not isinstance(rows, list) or len(rows) != 1:
+                raise ValueError(f"Expected exactly one target candle, received {len(rows) if isinstance(rows, list) else type(rows).__name__}")
+            row = rows[0]
+            if int(row[0]) != target_open_ms or int(row[6]) != target_close_ms - 1:
+                raise ValueError("Binance REST returned a candle with a mismatched open/close timestamp")
+            if int(time.time() * 1000) < target_close_ms + 300_000:
+                raise ValueError("Target candle has not yet reached close + 5 minutes")
+            return {
+                "symbol": symbol,
+                "status": "rest_fallback",
+                "timestamp": pd.to_datetime(target_open_ms, unit="ms", utc=True).isoformat(),
+                "open": float(row[1]), "high": float(row[2]), "low": float(row[3]),
+                "close": float(row[4]), "volume": float(row[5]),
+                "source": "Binance USD-M REST /fapi/v1/klines"
+            }
+        except Exception as exc:
+            errors.append(f"{type(exc).__name__}: {exc}")
+            if attempt < 3:
+                time.sleep(attempt)
+    return {"symbol": symbol, "status": "missing", "errors": errors}
+
+
 def collect(target_close_ms):
     started_at = utc_now().isoformat()
     universe = json.loads((DATA.parent / "universe.json").read_text(encoding="utf-8"))
@@ -406,6 +440,20 @@ def collect(target_close_ms):
             daily_futures = [daily_pool.submit(fetch_recent_daily_archives, s) for s in symbols]
             daily_results = {s:f.result() for s,f in zip(symbols,daily_futures)}
         ws_results = [f.result() for f in concurrent.futures.as_completed(ws_futures)]
+    # If the scheduled run started late or a WebSocket batch missed a symbol,
+    # recover only the exact closed target candle via Binance REST. A 451/403
+    # or any timestamp mismatch is recorded as missing; no proxy/bypass is used.
+    ws_received_symbols = {
+        stream.split("@", 1)[0].upper()
+        for result in ws_results
+        for stream in result.get("received", {})
+    }
+    rest_missing_symbols = sorted(set(symbols) - ws_received_symbols)
+    rest_fallback_results = []
+    if rest_missing_symbols:
+        with concurrent.futures.ThreadPoolExecutor(max_workers=12) as rest_pool:
+            futures = [rest_pool.submit(fetch_rest_target_bar, s, target_close_ms) for s in rest_missing_symbols]
+            rest_fallback_results = [f.result() for f in concurrent.futures.as_completed(futures)]
     LIVE.mkdir(parents=True, exist_ok=True)
     DAILY_ARCHIVES.mkdir(parents=True, exist_ok=True)
     daily_cutoff = (utc_now() - timedelta(days=40)).date()
@@ -422,7 +470,17 @@ def collect(target_close_ms):
         ws_missing.extend(result.get("missing", []))
         for stream, row in result.get("received", {}).items():
             symbol = stream.split("@",1)[0].upper()
+            row["source"] = "Binance USD-M WebSocket @kline_15m"
             live_rows.setdefault(symbol, []).append(row)
+    for result in rest_fallback_results:
+        if result.get("status") == "rest_fallback":
+            symbol = result["symbol"]
+            live_rows.setdefault(symbol, []).append({
+                "timestamp": result["timestamp"], "open": result["open"],
+                "high": result["high"], "low": result["low"],
+                "close": result["close"], "volume": result["volume"],
+                "source": result["source"]
+            })
     for symbol, rows in live_rows.items():
         dest = LIVE / f"{symbol}_15m.csv"
         old = pd.read_csv(dest) if dest.exists() else pd.DataFrame()
@@ -495,6 +553,9 @@ def collect(target_close_ms):
         "target_bar_open_utc":datetime.fromtimestamp((target_close_ms-900000)/1000,tz=timezone.utc).isoformat(),
         "history_months_requested":MONTHS,"history_results":history_results,
         "daily_archive_results":daily_results,"websocket_batches":ws_results,
+        "rest_fallback_results":rest_fallback_results,
+        "rest_fallback_received_count":sum(x.get("status") == "rest_fallback" for x in rest_fallback_results),
+        "rest_fallback_missing_count":sum(x.get("status") != "rest_fallback" for x in rest_fallback_results),
         "symbol_coverage":symbol_coverage,"missing_target_symbols":missing_target,
         "insufficient_history_symbols":insufficient_history,
         "symbols_with_gaps":symbols_with_gaps,
