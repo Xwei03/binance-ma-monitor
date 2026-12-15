@@ -1,10 +1,5 @@
 #!/usr/bin/env python3
-"""Hourly, read-only coverage check for Binance USD-M USDT perpetual klines.
-
-Discovers the current UM universe from the all-market mark-price WebSocket stream,
-then subscribes to 15m/1h/4h/1d klines in batches. No REST API, credentials,
-repository writes, trading actions, or Feishu notifications are used.
-"""
+"""Hourly read-only Binance USD-M USDT perpetual volume-filter + kline check."""
 import concurrent.futures
 import json
 import sys
@@ -14,11 +9,13 @@ from datetime import datetime, timezone
 import websocket
 
 BASE = "wss://fstream.binance.com/market/stream"
-INTERVALS = ("15m", "1h", "4h", "1d")
-MAX_STREAMS_PER_CONNECTION = 1000  # below Binance's documented 1024 limit
+INTERVALS = ("1h", "1d")
+VOLUME_THRESHOLD_USDT = 10_000_000
 DISCOVERY_SECONDS = 8
+TICKER_WAIT_SECONDS = 12
 KLINE_WAIT_SECONDS = 45
 CONNECT_ATTEMPTS = 3
+MAX_STREAMS_PER_CONNECTION = 800
 REPORT_PATH = "binance_ws_hourly_report.json"
 
 
@@ -26,15 +23,16 @@ def utc_now():
     return datetime.now(timezone.utc).isoformat()
 
 
-def unwrap(msg):
-    if isinstance(msg, dict) and "data" in msg:
-        return msg["data"]
-    return msg
+def chunks(items, size):
+    for i in range(0, len(items), size):
+        yield items[i:i + size]
 
 
 def discover_symbols():
+    # This all-market mark-price stream identifies the merged universe;
+    # st=1 means USD-M (UM), and dated contracts are excluded.
     url = BASE + "?streams=!markPrice@arr@1s"
-    print("Discovering USD-M universe from Binance all-market mark-price stream...")
+    print("Discovering USD-M symbols from Binance all-market mark-price stream...")
     ws = websocket.create_connection(url, timeout=10)
     ws.settimeout(2)
     symbols = set()
@@ -43,9 +41,10 @@ def discover_symbols():
     try:
         while time.time() < deadline:
             try:
-                payload = unwrap(json.loads(ws.recv()))
+                msg = json.loads(ws.recv())
             except websocket.WebSocketTimeoutException:
                 continue
+            payload = msg.get("data", msg) if isinstance(msg, dict) else msg
             if isinstance(payload, dict):
                 payload = [payload]
             if not isinstance(payload, list):
@@ -55,8 +54,6 @@ def discover_symbols():
                 if not isinstance(item, dict):
                     continue
                 symbol = item.get("s")
-                # st=1 identifies USDⓈ-M after the UM/CM stream-universe merge.
-                # Dated delivery contracts contain an underscore; exclude them.
                 if (
                     item.get("st") == 1
                     and isinstance(symbol, str)
@@ -66,25 +63,91 @@ def discover_symbols():
                     symbols.add(symbol.upper())
     finally:
         ws.close()
-
     if not symbols:
-        raise RuntimeError(
-            "No USD-M USDT symbols discovered. The all-market stream may be "
-            "blocked, empty, or missing the required st=1 contract-type field."
-        )
+        raise RuntimeError("No USD-M USDT symbols discovered from mark-price stream.")
     return sorted(symbols), raw_items
 
 
-def chunks(items, size):
-    for i in range(0, len(items), size):
-        yield items[i:i + size]
+def fetch_ticker_batch(batch_id, symbols):
+    expected = {f"{s.lower()}@ticker": s for s in symbols}
+    latest = {}
+    errors = []
+    attempts = 0
+    last_error = None
+
+    for attempt in range(1, CONNECT_ATTEMPTS + 1):
+        remaining = set(expected) - set(latest)
+        if not remaining:
+            break
+        ws = None
+        try:
+            attempts += 1
+            ws = websocket.create_connection(BASE, timeout=10)
+            ws.settimeout(2)
+            ws.send(json.dumps({
+                "method": "SUBSCRIBE",
+                "params": sorted(remaining),
+                "id": batch_id * 10 + attempt,
+            }))
+            deadline = time.time() + TICKER_WAIT_SECONDS
+            while time.time() < deadline and set(expected) - set(latest):
+                try:
+                    msg = json.loads(ws.recv())
+                except websocket.WebSocketTimeoutException:
+                    continue
+                if not isinstance(msg, dict):
+                    continue
+                if msg.get("code") is not None:
+                    errors.append(str(msg))
+                    continue
+                stream = msg.get("stream")
+                data = msg.get("data", {})
+                if stream not in expected or not isinstance(data, dict):
+                    continue
+                if data.get("e") != "24hrTicker":
+                    continue
+                try:
+                    quote_volume = float(data.get("q", "nan"))
+                except (TypeError, ValueError):
+                    continue
+                latest[stream] = {
+                    "symbol": expected[stream],
+                    "quote_volume_24h_usdt": quote_volume,
+                    "event_time": data.get("E"),
+                }
+            if set(expected) - set(latest):
+                last_error = f"Ticker timeout: {len(set(expected) - set(latest))} symbols not observed"
+        except Exception as exc:
+            last_error = f"{type(exc).__name__}: {exc}"
+            errors.append(last_error)
+            print(f"Ticker batch {batch_id}: {last_error}")
+        finally:
+            if ws is not None:
+                try:
+                    ws.close()
+                except Exception:
+                    pass
+        if set(expected) - set(latest) and attempt < CONNECT_ATTEMPTS:
+            time.sleep(attempt * 2)
+
+    missing = sorted(expected[s] for s in set(expected) - set(latest))
+    return {
+        "batch": batch_id,
+        "expected": len(expected),
+        "received": len(latest),
+        "missing_symbols": missing,
+        "connect_attempts": attempts,
+        "errors": errors,
+        "last_error": last_error,
+        "tickers": latest,
+    }
 
 
-def test_batch(batch_id, streams):
+def test_kline_batch(batch_id, streams):
     expected = set(streams)
     received = {}
     errors = []
-    connect_count = 0
+    attempts = 0
     last_error = None
 
     for attempt in range(1, CONNECT_ATTEMPTS + 1):
@@ -93,19 +156,14 @@ def test_batch(batch_id, streams):
             break
         ws = None
         try:
-            connect_count += 1
-            ws = websocket.create_connection(BASE, timeout=10, enable_multithread=True)
+            attempts += 1
+            ws = websocket.create_connection(BASE, timeout=10)
             ws.settimeout(2)
-            request_id = batch_id * 10 + attempt
             ws.send(json.dumps({
                 "method": "SUBSCRIBE",
                 "params": sorted(remaining),
-                "id": request_id,
+                "id": batch_id * 10 + attempt,
             }))
-            print(
-                f"Batch {batch_id}: connected; subscribed to {len(remaining)} "
-                f"remaining streams (attempt {attempt})."
-            )
             deadline = time.time() + KLINE_WAIT_SECONDS
             while time.time() < deadline and expected - set(received):
                 try:
@@ -121,11 +179,11 @@ def test_batch(batch_id, streams):
                 data = msg.get("data", {})
                 if stream not in expected or not isinstance(data, dict):
                     continue
-                kline = data.get("k")
-                if data.get("e") != "kline" or not isinstance(kline, dict):
+                k = data.get("k")
+                if data.get("e") != "kline" or not isinstance(k, dict):
                     continue
-                symbol = data.get("s") or kline.get("s")
-                interval = kline.get("i")
+                symbol = data.get("s") or k.get("s")
+                interval = k.get("i")
                 if not symbol or interval not in INTERVALS:
                     continue
                 if stream != f"{symbol.lower()}@kline_{interval}":
@@ -134,15 +192,15 @@ def test_batch(batch_id, streams):
                     "symbol": symbol.upper(),
                     "interval": interval,
                     "event_time": data.get("E"),
-                    "kline_start": kline.get("t"),
-                    "is_closed": kline.get("x"),
+                    "kline_start": k.get("t"),
+                    "is_closed": k.get("x"),
                 }
             if expected - set(received):
-                last_error = f"Timed out waiting for {len(expected - set(received))} streams"
+                last_error = f"Kline timeout: {len(expected - set(received))} streams not observed"
         except Exception as exc:
             last_error = f"{type(exc).__name__}: {exc}"
             errors.append(last_error)
-            print(f"Batch {batch_id}: {last_error}")
+            print(f"Kline batch {batch_id}: {last_error}")
         finally:
             if ws is not None:
                 try:
@@ -150,15 +208,15 @@ def test_batch(batch_id, streams):
                 except Exception:
                     pass
         if expected - set(received) and attempt < CONNECT_ATTEMPTS:
-            time.sleep(2 * attempt)
+            time.sleep(attempt * 2)
 
     missing = sorted(expected - set(received))
     return {
         "batch": batch_id,
         "expected": len(expected),
         "received": len(received),
-        "missing": missing,
-        "connect_attempts": connect_count,
+        "missing_streams": missing,
+        "connect_attempts": attempts,
         "errors": errors,
         "last_error": last_error,
         "received_streams": received,
@@ -167,99 +225,139 @@ def test_batch(batch_id, streams):
 
 def main():
     started = utc_now()
-    print(f"Hourly Binance USD-M WebSocket coverage test started: {started}")
-    symbols, raw_items = discover_symbols()
-    streams = [
-        f"{symbol.lower()}@kline_{interval}"
-        for symbol in symbols
-        for interval in INTERVALS
-    ]
-    batches = list(chunks(streams, MAX_STREAMS_PER_CONNECTION))
-    print(
-        f"Discovered {len(symbols)} USD-M USDT perpetual candidates; "
-        f"{len(streams)} kline streams across {len(batches)} connection batches."
-    )
+    print(f"Hourly Binance volume-filtered kline test started: {started}")
 
-    results = []
-    with concurrent.futures.ThreadPoolExecutor(max_workers=min(8, len(batches))) as pool:
+    symbols, raw_items = discover_symbols()
+    print(f"Discovered {len(symbols)} USD-M USDT perpetual symbols.")
+
+    ticker_batches = list(chunks(symbols, MAX_STREAMS_PER_CONNECTION))
+    ticker_results = []
+    with concurrent.futures.ThreadPoolExecutor(max_workers=min(8, len(ticker_batches))) as pool:
         futures = [
-            pool.submit(test_batch, index + 1, batch)
-            for index, batch in enumerate(batches)
+            pool.submit(fetch_ticker_batch, i + 1, batch)
+            for i, batch in enumerate(ticker_batches)
         ]
         for future in concurrent.futures.as_completed(futures):
-            results.append(future.result())
-    results.sort(key=lambda item: item["batch"])
+            ticker_results.append(future.result())
+    ticker_results.sort(key=lambda x: x["batch"])
 
-    received_total = sum(item["received"] for item in results)
-    expected_total = len(streams)
-    missing_streams = [
-        stream for item in results for stream in item["missing"]
+    ticker_map = {}
+    for result in ticker_results:
+        ticker_map.update(result["tickers"])
+
+    eligible = sorted(
+        value["symbol"]
+        for value in ticker_map.values()
+        if value["quote_volume_24h_usdt"] >= VOLUME_THRESHOLD_USDT
+    )
+    ticker_missing = sorted(
+        symbol
+        for result in ticker_results
+        for symbol in result["missing_symbols"]
+    )
+
+    print(
+        f"24h ticker received: {len(ticker_map)}/{len(symbols)}; "
+        f"volume >= {VOLUME_THRESHOLD_USDT:,} USDT: {len(eligible)} symbols."
+    )
+    if ticker_missing:
+        print("Ticker data missing for:", ", ".join(ticker_missing[:30]))
+
+    kline_streams = [
+        f"{symbol.lower()}@kline_{interval}"
+        for symbol in eligible
+        for interval in INTERVALS
     ]
-    by_interval = {}
+    kline_batches = list(chunks(kline_streams, MAX_STREAMS_PER_CONNECTION))
+    kline_results = []
+    if kline_batches:
+        with concurrent.futures.ThreadPoolExecutor(max_workers=min(8, len(kline_batches))) as pool:
+            futures = [
+                pool.submit(test_kline_batch, i + 1, batch)
+                for i, batch in enumerate(kline_batches)
+            ]
+            for future in concurrent.futures.as_completed(futures):
+                kline_results.append(future.result())
+        kline_results.sort(key=lambda x: x["batch"])
+
+    received_streams = {}
+    for result in kline_results:
+        received_streams.update(result["received_streams"])
+
+    interval_coverage = {}
     for interval in INTERVALS:
-        expected = len(symbols)
-        received = sum(
-            1
-            for item in results
-            for value in item["received_streams"].values()
+        received_symbols = sorted(
+            value["symbol"]
+            for value in received_streams.values()
             if value["interval"] == interval
         )
-        by_interval[interval] = {
+        expected = len(eligible)
+        interval_coverage[interval] = {
             "expected_symbols": expected,
-            "received_symbols": received,
-            "missing_symbols": sorted(
-                stream.split("@", 1)[0].upper()
-                for stream in missing_streams
-                if stream.endswith("@kline_" + interval)
-            ),
+            "received_symbols": len(received_symbols),
+            "missing_symbols": sorted(set(eligible) - set(received_symbols)),
         }
 
+    expected_klines = len(kline_streams)
+    received_klines = len(received_streams)
     report = {
         "started_at": started,
         "finished_at": utc_now(),
         "endpoint": BASE,
-        "universe_source": "!markPrice@arr@1s (st=1, USDT quote, no dated suffix)",
+        "universe_source": "!markPrice@arr@1s; st=1 USD-M; USDT quote; no dated suffix",
+        "volume_source": "per-symbol @ticker WebSocket 24hrTicker field q",
+        "volume_window": "rolling 24 hours, not UTC calendar day",
+        "volume_threshold_usdt": VOLUME_THRESHOLD_USDT,
         "discovery_raw_items_seen": raw_items,
-        "symbol_count": len(symbols),
-        "symbols": symbols,
+        "discovered_symbol_count": len(symbols),
+        "discovered_symbols": symbols,
+        "ticker_received_count": len(ticker_map),
+        "ticker_missing_symbols": ticker_missing,
+        "eligible_symbol_count": len(eligible),
+        "eligible_symbols": eligible,
         "intervals": list(INTERVALS),
-        "expected_stream_count": expected_total,
-        "received_stream_count": received_total,
-        "coverage_percent": round(100 * received_total / expected_total, 2)
-            if expected_total else 0,
-        "batch_count": len(batches),
-        "interval_coverage": by_interval,
-        "missing_streams": missing_streams,
-        "batch_results": results,
+        "expected_kline_stream_count": expected_klines,
+        "received_kline_stream_count": received_klines,
+        "kline_coverage_percent": round(100 * received_klines / expected_klines, 2)
+            if expected_klines else 100.0,
+        "interval_coverage": interval_coverage,
+        "ticker_batches": [
+            {k: v for k, v in result.items() if k != "tickers"}
+            for result in ticker_results
+        ],
+        "kline_batches": [
+            {k: v for k, v in result.items() if k != "received_streams"}
+            for result in kline_results
+        ],
         "note": (
-            "A stream without an update during the observation window is marked "
-            "missing; this can mean no trade-driven kline update during that "
-            "window, not necessarily a subscription rejection. The universe is "
-            "derived from the live all-market mark-price stream, not REST exchangeInfo."
+            "The 24h volume q is quote-asset turnover in the rolling 24-hour "
+            "window. Missing ticker responses are reported separately; do not "
+            "treat a partial ticker universe as a complete market scan. Kline "
+            "coverage is checked only for symbols whose ticker q was observed "
+            "and met the threshold."
         ),
     }
 
     with open(REPORT_PATH, "w", encoding="utf-8") as f:
         json.dump(report, f, ensure_ascii=False, indent=2)
 
-    print("\n===== COVERAGE SUMMARY =====")
-    print(f"USD-M USDT symbols: {len(symbols)}")
-    print(f"Kline streams received: {received_total}/{expected_total}")
-    print(f"Coverage: {report['coverage_percent']}%")
-    for interval, stats in by_interval.items():
+    print("\n===== HOURLY COVERAGE SUMMARY =====")
+    print(f"USD-M USDT perpetual universe: {len(symbols)}")
+    print(f"24h ticker coverage: {len(ticker_map)}/{len(symbols)}")
+    print(f"Eligible >= 10,000,000 USDT: {len(eligible)}")
+    for interval, stats in interval_coverage.items():
         print(
             f"{interval}: {stats['received_symbols']}/"
-            f"{stats['expected_symbols']} symbols"
+            f"{stats['expected_symbols']} eligible symbols"
         )
-    if missing_streams:
-        print("Missing stream examples:", ", ".join(missing_streams[:30]))
-        print(f"Full missing list saved in {REPORT_PATH}")
+    print(f"Kline streams: {received_klines}/{expected_klines}")
     print(f"Report saved: {REPORT_PATH}")
 
-    if received_total != expected_total:
-        print("RESULT: INCOMPLETE - at least one expected kline stream was not observed.")
+    # A partial ticker universe is not allowed to be reported as full success.
+    if ticker_missing or received_klines != expected_klines:
+        print("RESULT: INCOMPLETE - missing ticker or eligible kline data.")
         return 1
-    print("RESULT: SUCCESS - every discovered symbol/interval stream produced a kline update.")
+    print("RESULT: SUCCESS - all observed eligible symbols returned 1h and 1d klines.")
     return 0
 
 
