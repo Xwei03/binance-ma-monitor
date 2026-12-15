@@ -158,24 +158,24 @@ def fetch_recent_daily_archives(symbol):
     DAILY_ARCHIVES.mkdir(parents=True, exist_ok=True)
     now = utc_now()
     reports = []
-    # Daily archive is published the following day; retry the last three complete UTC days.
-    for offset in (1, 2, 3):
-        day = (now - timedelta(days=offset)).replace(hour=0, minute=0, second=0, microsecond=0)
+    # The current month has no monthly archive yet. Backfill every completed UTC
+    # day this month; retry missing/not-yet-published files on later runs.
+    day = now.replace(day=1, hour=0, minute=0, second=0, microsecond=0)
+    today = now.replace(hour=0, minute=0, second=0, microsecond=0)
+    while day < today:
         dest = DAILY_ARCHIVES / f"{symbol}_{day:%Y-%m-%d}.csv"
-        if dest.exists():
-            continue
-        try:
-            df = read_archive(day_url(symbol, day), missing_ok=True)
-            if df is None:
-                reports.append({"date":day.strftime("%Y-%m-%d"),"status":"not_published"})
-                continue
-            if not df.empty:
-                df.to_csv(dest, index=False)
-            reports.append({"date":day.strftime("%Y-%m-%d"),"status":"downloaded","bars":len(df)})
-        except Exception as exc:
-            reports.append({"date":day.strftime("%Y-%m-%d"),"status":"error","error":str(exc)})
+        if not dest.exists():
+            try:
+                df = read_archive(day_url(symbol, day), missing_ok=True)
+                if df is None:
+                    reports.append({"date":day.strftime("%Y-%m-%d"),"status":"not_published"})
+                elif not df.empty:
+                    df.to_csv(dest, index=False)
+                    reports.append({"date":day.strftime("%Y-%m-%d"),"status":"downloaded","bars":len(df)})
+            except Exception as exc:
+                reports.append({"date":day.strftime("%Y-%m-%d"),"status":"error","error":str(exc)})
+        day += timedelta(days=1)
     return reports
-
 def listen_batch(batch_id, symbols, target_close_ms):
     expected_open = target_close_ms - 15 * 60 * 1000
     expected = {f"{s.lower()}@kline_15m": s for s in symbols}
@@ -294,8 +294,12 @@ def collect(target_close_ms):
             d = d.dropna(subset=["timestamp","open","high","low","close","volume"])
             d = d.drop_duplicates("timestamp").sort_values("timestamp")
             d.to_csv(DATA / f"{symbol}_15m.csv",index=False)
+            gaps = d.timestamp.diff().dt.total_seconds().dropna()
+            gap_count = int((gaps > 900).sum())
+            missing_bars = int(sum(max(0, round(v/900)-1) for v in gaps if v > 900))
             symbol_coverage[symbol] = {
                 "bars":len(d),"first":d.timestamp.iloc[0].isoformat(),"last":d.timestamp.iloc[-1].isoformat(),
+                "gap_count":gap_count,"missing_15m_bars_estimate":missing_bars,
                 "target_bar_present":bool((d.timestamp == pd.to_datetime(target_close_ms-900000,unit="ms",utc=True)).any())
             }
         else:
@@ -306,6 +310,7 @@ def collect(target_close_ms):
         time.sleep(target_run_time-time.time())
     missing_target = sorted(s for s,v in symbol_coverage.items() if not v.get("target_bar_present"))
     insufficient_history = sorted(s for s,v in symbol_coverage.items() if v.get("bars",0) < 500)
+    symbols_with_gaps = sorted(s for s,v in symbol_coverage.items() if v.get("gap_count",0) > 0)
     report = {
         "started_at":None,"finished_at":utc_now().isoformat(),
         "universe_source":"Binance USD-M USDT perpetuals; rolling 24h ticker quote volume q",
@@ -316,9 +321,10 @@ def collect(target_close_ms):
         "daily_archive_results":daily_results,"websocket_batches":ws_results,
         "symbol_coverage":symbol_coverage,"missing_target_symbols":missing_target,
         "insufficient_history_symbols":insufficient_history,
+        "symbols_with_gaps":symbols_with_gaps,
         "ticker_universe_incomplete":bool(universe.get("universe_incomplete")),
         "universe_ticker_missing":universe.get("ticker_missing",[]),
-        "complete":not missing_target and not insufficient_history and not universe.get("universe_incomplete"),
+        "complete":not missing_target and not insufficient_history and not symbols_with_gaps and not universe.get("universe_incomplete"),
         "limitations":[
             "Historical universe is selected using the current rolling-24h volume filter; historical survivorship bias is present.",
             "Only closed 15m bars are used. 1h/4h/1d bars are aggregated from closed 15m bars.",
