@@ -27,17 +27,24 @@ def synthetic_15m(n=32000,seed=20261216):
 
 def load_bases(allow_synthetic=False):
     bases={}; skipped={}
-    for f in sorted(DATA.glob("*_15m.csv")):
-        symbol=f.stem[:-4].upper()
+    universe_file=DATA.parent/"universe.txt"
+    if not universe_file.exists():
+        raise RuntimeError("Missing current eligible universe file; run the Binance discovery stage first.")
+    symbols=[s.strip().upper() for s in universe_file.read_text().splitlines() if s.strip()]
+    if not symbols:
+        raise RuntimeError("Eligible Binance universe is empty; refusing to backtest.")
+    for symbol in symbols:
+        f=DATA/f"{symbol}_15m.csv"
+        if not f.exists():
+            skipped[symbol]="missing collected 15m data file"; continue
         try:
             d=pd.read_csv(f)
             req=["timestamp","open","high","low","close","volume"]
             if not set(req).issubset(d.columns):
                 skipped[symbol]="missing required columns"; continue
             d["timestamp"]=pd.to_datetime(d.timestamp,utc=True,errors="coerce")
-            for c in req[1:]: d[c]=pd.to_numeric(d[c],errors="coerce")
+            for col in req[1:]: d[col]=pd.to_numeric(d[col],errors="coerce")
             d=d.dropna(subset=req).sort_values("timestamp").drop_duplicates("timestamp").reset_index(drop=True)
-            # Do not admit a still-forming 15m candle.
             d=d[d.timestamp+pd.Timedelta(minutes=15)<=pd.Timestamp.now(tz="UTC")]
             if len(d)<500:
                 skipped[symbol]=f"only {len(d)} closed 15m bars; minimum is 500"; continue
@@ -48,18 +55,25 @@ def load_bases(allow_synthetic=False):
         bases["SYNTHETIC_ONLY"]=synthetic_15m()
         return bases,skipped,"synthetic_15m"
     if not bases:
-        raise RuntimeError("No eligible symbol has 500 or more verified closed 15m candles.")
+        raise RuntimeError("No current eligible symbol has 500 or more verified closed 15m candles.")
     return bases,skipped,"binance_usdm_public_data"
 
+
 def aggregate(base,rule):
-    if rule=="15min": return base.copy()
+    if rule=="15min":
+        return base.copy()
     z=base.set_index("timestamp")
-    return z.resample(rule,label="right",closed="left").agg(
+    d=z.resample(rule,label="right",closed="left").agg(
       open=("open","first"),high=("high","max"),low=("low","min"),
       close=("close","last"),volume=("volume","sum")).dropna().reset_index()
+    # Keep candle timestamps at their OPEN; the close time is open + timeframe.
+    d["timestamp"]=d.timestamp-pd.Timedelta(rule)
+    return d
 
-def enrich(d,higher):
+
+def enrich(d,higher,timeframe):
     x=d.copy()
+    x["decision_time"]=x.timestamp+pd.Timedelta(RULES[timeframe])
     prev=x.close.shift(1)
     tr=pd.concat([x.high-x.low,(x.high-prev).abs(),(x.low-prev).abs()],axis=1).max(axis=1)
     x["atr"]=tr.rolling(ATR_N,min_periods=ATR_N).mean()
@@ -77,10 +91,12 @@ def enrich(d,higher):
         hh=h[["timestamp","close"]].copy()
         hh[label+"_ema20"]=hh.close.ewm(span=20,adjust=False).mean()
         hh[label+"_ema50"]=hh.close.ewm(span=50,adjust=False).mean()
-        hh=hh[["timestamp",label+"_ema20",label+"_ema50"]]
-        x=pd.merge_asof(x.sort_values("timestamp"),hh.sort_values("timestamp"),
-          on="timestamp",direction="backward",allow_exact_matches=True)
-    return x
+        hh["close_time"]=hh.timestamp+pd.Timedelta(RULES[label])
+        hh=hh[["close_time",label+"_ema20",label+"_ema50"]]
+        x=pd.merge_asof(x.sort_values("decision_time"),hh.sort_values("close_time"),
+          left_on="decision_time",right_on="close_time",direction="backward",allow_exact_matches=True)
+        x=x.drop(columns=["close_time"])
+    return x.sort_values("timestamp").reset_index(drop=True)
 
 def signals(x,higher_labels):
     up=x.ema20>x.ema50; dn=x.ema20<x.ema50
@@ -104,7 +120,7 @@ def backtest(x,pair):
         raw_entry=float(x.open.iloc[entry_bar])
         entry=raw_entry*(1+SLIPPAGE*side)
         atr=float(x.atr.iloc[i]); stop=entry-side*1.5*atr; target=entry+side*2.5*atr
-        end=min(i+1+HOLD_BARS,len(x)-1); exit_price=None; reason="time"; exit_i=end
+        end=min(i+HOLD_BARS,len(x)-1); exit_price=None; reason="time"; exit_i=end
         for j in range(entry_bar,end+1):
             hi,lo=float(x.high.iloc[j]),float(x.low.iloc[j])
             hit_sl=(lo<=stop) if side==1 else (hi>=stop)
@@ -178,10 +194,10 @@ def main():
             frames={k:aggregate(base,rule) for k,rule in RULES.items()}
             d=frames[tf]
             if len(d)<100:
-                skipped.setdefault(symbol,{}) 
+                skipped.setdefault(symbol,{})[tf]=f"only {len(d)} bars; minimum is 100 for this timeframe"
                 continue
             higher={h:frames[h] for h in HIGHER[tf]}
-            x=enrich(d,higher)
+            x=enrich(d,higher,tf)
             per_symbol[symbol]={"candles":len(x),"start":x.timestamp.iloc[0].isoformat(),
               "end":x.timestamp.iloc[-1].isoformat(),
               "variants":{name:backtest(x,pair) for name,pair in signals(x,HIGHER[tf]).items()}}
@@ -194,7 +210,7 @@ def main():
       "mode":mode,"source":"Binance USD-M Futures public 15m klines (Data Vision monthly/daily archives + closed WebSocket candles)",
       "universe_filter":"all Binance USD-M USDT perpetuals with rolling 24h quote turnover q >= 10,000,000 USDT",
       "historical_universe_note":"Current eligible universe is applied to historical data; survivorship bias is present.",
-      "timeframes":per_tf,"selected_timeframes":selected,
+      "timeframes":per_tf,"selected_timeframes":selected,\n      "current_eligible_symbols":sorted(bases),
       "skipped_symbols":skipped,
       "data_quality":collection,
       "assumptions":{"fee_per_side":FEE,"slippage_per_side":SLIPPAGE,"stop_atr":1.5,"target_atr":2.5,
