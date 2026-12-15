@@ -187,6 +187,10 @@ jobs:
           print("Eligible symbols:", len(r.get("eligible_symbols", [])))
           print("Missing target bars:", len(r.get("missing_target_symbols", [])))
           print("Insufficient history:", len(r.get("insufficient_history_symbols", [])))
+          print("REST gap bars expected:", r.get("gap_recovery_expected_bars", 0))
+          print("REST gap bars recovered:", r.get("gap_recovery_received_bars", 0))
+          print("REST gap bars still missing:", r.get("gap_recovery_missing_bars", 0))
+          print("Gap recovery error symbols:", len(r.get("gap_recovery_symbols_with_errors", [])))
           if not r.get("complete", False):
               print("INCOMPLETE: results are partial and must not be treated as full-market results.")
               sys.exit(1)
