@@ -345,7 +345,7 @@ def main():
             "treat a partial ticker universe as a complete market scan. Kline "
             "coverage is checked only for symbols whose ticker q was observed "
             "and met the threshold. The 1h stream is checked hourly; the native 1d stream "
-            "is checked by its separate daily workflow once per day at 00:17 UTC."
+            "is checked by its separate daily workflow once per day at 00:00 UTC."
         ),
     }
 
