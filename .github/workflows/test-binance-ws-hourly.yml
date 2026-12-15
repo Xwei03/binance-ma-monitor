@@ -28,10 +28,10 @@ jobs:
       - name: Install WebSocket client
         run: python -m pip install --disable-pip-version-check websocket-client
 
-      - name: Discover all USD-M USDT perpetuals and test four kline intervals
+      - name: Discover USD-M USDT perpetuals; check 1h hourly and 1d once at 00:17 UTC
         run: python binance_ws_hourly_test.py
 
-      - name: Upload hourly coverage report
+      - name: Upload Binance kline coverage report
         if: always()
         uses: actions/upload-artifact@v4
         with:
