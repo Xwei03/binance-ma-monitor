@@ -1,7 +1,8 @@
 #!/usr/bin/env python3
-"""Hourly read-only Binance USD-M USDT perpetual volume-filter + kline check."""
+"""Read-only Binance USD-M USDT perpetual volume-filter + kline check."""
 import concurrent.futures
 import json
+import os
 import sys
 import time
 from datetime import datetime, timezone
@@ -227,9 +228,13 @@ def test_kline_batch(batch_id, streams, active_intervals):
 def main():
     started_dt = datetime.now(timezone.utc)
     started = started_dt.isoformat()
-    # The hourly workflow runs once per hour at minute 17 UTC. Include the
-    # native Binance daily kline only in the 00:00 UTC run, once per UTC day.
-    active_intervals = HOURLY_INTERVALS + ((DAILY_INTERVAL,) if started_dt.hour == 0 else ())
+    # Each independent workflow selects its own interval(s) via environment.
+    # Default to hourly so manual runs cannot accidentally trigger daily checks.
+    configured = os.getenv("BINANCE_KLINE_INTERVALS", "1h")
+    active_intervals = tuple(x.strip() for x in configured.split(",") if x.strip())
+    allowed_intervals = set(HOURLY_INTERVALS) | {DAILY_INTERVAL}
+    if not active_intervals or any(x not in allowed_intervals for x in active_intervals):
+        raise ValueError(f"Invalid BINANCE_KLINE_INTERVALS: {configured}")
     print(f"Binance volume-filtered kline test started: {started}; intervals={active_intervals}")
 
     symbols, raw_items = discover_symbols()
@@ -340,7 +345,7 @@ def main():
             "treat a partial ticker universe as a complete market scan. Kline "
             "coverage is checked only for symbols whose ticker q was observed "
             "and met the threshold. The 1h stream is checked hourly; the native 1d stream "
-            "is checked only in the 00:17 UTC workflow run, once per UTC day."
+            "is checked by its separate daily workflow once per day at 00:17 UTC."
         ),
     }
 
