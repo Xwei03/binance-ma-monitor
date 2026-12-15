@@ -1,0 +1,26 @@
+name: Strategy Lab Smoke Test
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  smoke-test:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: strategy-lab
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+      - run: pip install -r strategy_lab/requirements.txt
+      - run: python strategy_lab/run_tests.py
+      - uses: actions/upload-artifact@v4
+        with:
+          name: strategy-lab-smoke-report-${{ github.run_id }}
+          path: strategy_lab/results/strategy_lab_report.json
+          retention-days: 30
