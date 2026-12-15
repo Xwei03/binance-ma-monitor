@@ -7,9 +7,7 @@ repository writes, trading actions, or Feishu notifications are used.
 """
 import concurrent.futures
 import json
-import os
 import sys
-import threading
 import time
 from datetime import datetime, timezone
 
@@ -22,7 +20,6 @@ DISCOVERY_SECONDS = 8
 KLINE_WAIT_SECONDS = 45
 CONNECT_ATTEMPTS = 3
 REPORT_PATH = "binance_ws_hourly_report.json"
-lock = threading.Lock()
 
 
 def utc_now():
@@ -38,7 +35,7 @@ def unwrap(msg):
 def discover_symbols():
     url = BASE + "?streams=!markPrice@arr@1s"
     print("Discovering USD-M universe from Binance all-market mark-price stream...")
-    ws = websocket.create_connection(url, timeout=10, enable_multithread=True)
+    ws = websocket.create_connection(url, timeout=10)
     ws.settimeout(2)
     symbols = set()
     raw_items = 0
