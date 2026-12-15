@@ -1,12 +1,15 @@
-name: Strategy Lab Four-Timeframe Test
+name: Strategy Lab Independent Timeframe Tests
 
 on:
   schedule:
-    - cron: '5,20,35,50 * * * *'
+    - cron: '0,15,30,45 * * * *' # 15m: every quarter-hour
+    - cron: '5 * * * *'         # 1h: five minutes after each hour
+    - cron: '10 */4 * * *'      # 4h: ten minutes after each 4h close
+    - cron: '15 0 * * *'        # 1d: fifteen minutes after UTC daily close
   workflow_dispatch:
 
 concurrency:
-  group: strategy-lab-four-timeframe
+  group: strategy-lab-${{ github.event.schedule || 'manual' }}
   cancel-in-progress: false
 
 permissions:
@@ -25,12 +28,25 @@ jobs:
           python-version: "3.11"
       - name: Install dependencies
         run: python -m pip install --disable-pip-version-check -r strategy_lab/requirements.txt
-      - name: Run isolated four-timeframe research
-        run: python strategy_lab/run_tests.py
+      - name: Select due timeframe
+        id: select
+        env:
+          SCHEDULE: ${{ github.event.schedule }}
+        shell: bash
+        run: |
+          case "$SCHEDULE" in
+            '0,15,30,45 * * * *') echo "timeframes=15m" >> "$GITHUB_OUTPUT" ;;
+            '5 * * * *') echo "timeframes=1h" >> "$GITHUB_OUTPUT" ;;
+            '10 */4 * * *') echo "timeframes=4h" >> "$GITHUB_OUTPUT" ;;
+            '15 0 * * *') echo "timeframes=1d" >> "$GITHUB_OUTPUT" ;;
+            *) echo "timeframes=15m,1h,4h,1d" >> "$GITHUB_OUTPUT" ;;
+          esac
+      - name: Run only the due timeframe
+        run: python strategy_lab/run_tests.py --timeframes "${{ steps.select.outputs.timeframes }}"
       - uses: actions/upload-artifact@v4
         if: always()
         with:
-          name: strategy-lab-four-timeframe-${{ github.run_id }}
+          name: strategy-lab-${{ steps.select.outputs.timeframes }}-${{ github.run_id }}
           path: strategy_lab/results/strategy_lab_report.json
           if-no-files-found: warn
           retention-days: 30
