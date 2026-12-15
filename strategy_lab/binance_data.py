@@ -192,10 +192,11 @@ def discover():
     for result in ticker_results:
         ticker_map.update(result["tickers"])
         missing.extend(result["missing_symbols"])
-    eligible = sorted(
-        x["symbol"] for x in ticker_map.values()
-        if x["quote_volume_24h_usdt"] >= THRESHOLD
+    eligible_tickers = sorted(
+        [x for x in ticker_map.values() if x["quote_volume_24h_usdt"] >= THRESHOLD],
+        key=lambda x: x["symbol"]
     )
+    eligible = [x["symbol"] for x in eligible_tickers]
     if not eligible:
         raise RuntimeError("No eligible symbols; refusing to run an empty or guessed universe.")
     DATA.mkdir(parents=True, exist_ok=True)
@@ -209,6 +210,7 @@ def discover():
         "ticker_received": len(ticker_map),
         "ticker_missing": sorted(missing),
         "eligible_symbols": eligible,
+        "eligible_tickers": eligible_tickers,
         "eligible_count": len(eligible),
         "universe_incomplete": bool(missing)
     }, ensure_ascii=False, indent=2), encoding="utf-8")
@@ -324,6 +326,7 @@ def listen_batch(batch_id, symbols, target_close_ms):
     return {"batch":batch_id,"received":received,"missing":[expected[s] for s in missing],"errors":errors}
 
 def collect(target_close_ms):
+    started_at = utc_now().isoformat()
     universe = json.loads((DATA.parent / "universe.json").read_text(encoding="utf-8"))
     symbols = universe["eligible_symbols"]
     batches = list(chunks(symbols, MAX_STREAMS))
@@ -406,9 +409,12 @@ def collect(target_close_ms):
     insufficient_history = sorted(s for s,v in symbol_coverage.items() if v.get("bars",0) < 500)
     symbols_with_gaps = sorted(s for s,v in symbol_coverage.items() if v.get("gap_count",0) > 0)
     report = {
-        "started_at":None,"finished_at":utc_now().isoformat(),
+        "started_at":started_at,"finished_at":utc_now().isoformat(),
         "universe_source":"Binance USD-M USDT perpetuals; rolling 24h ticker quote volume q",
         "volume_threshold_usdt":THRESHOLD,"eligible_symbols":symbols,
+        "eligible_ticker_details":universe.get("eligible_tickers",[]),
+        "ticker_received_count":universe.get("ticker_received",0),
+        "ticker_missing_symbols":universe.get("ticker_missing",[]),
         "target_close_utc":datetime.fromtimestamp(target_close_ms/1000,tz=timezone.utc).isoformat(),
         "target_bar_open_utc":datetime.fromtimestamp((target_close_ms-900000)/1000,tz=timezone.utc).isoformat(),
         "history_months_requested":MONTHS,"history_results":history_results,
