@@ -440,6 +440,11 @@ def collect(target_close_ms):
         except Exception:
             pass
     DATA.mkdir(parents=True, exist_ok=True)
+    eligible_set = set(symbols)
+    for stale_path in DATA.glob("*_15m.csv"):
+        stale_symbol = stale_path.stem[:-4].upper()
+        if stale_symbol not in eligible_set:
+            stale_path.unlink()
     symbol_coverage = {}
     for symbol in symbols:
         frames = []
