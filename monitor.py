@@ -251,6 +251,74 @@ def save_state(st):
     with open(STATE + ".tmp", "w", encoding="utf8") as f: json.dump(st, f, ensure_ascii=False)
     os.replace(STATE + ".tmp", STATE)
 
+def review_pack(d):
+    e20, e60, e120, a14 = ema(d.c, 20), ema(d.c, 60), ema(d.c, 120), atr(d)
+    rows = []
+    for i, r in d.iterrows():
+        vals = [e20.iloc[i], e60.iloc[i], e120.iloc[i], a14.iloc[i]]
+        rows.append({
+            "ts": int(r.ts), "o": float(r.o), "h": float(r.h), "l": float(r.l),
+            "c": float(r.c), "v": float(r.v),
+            "ema20": None if pd.isna(vals[0]) else float(vals[0]),
+            "ema60": None if pd.isna(vals[1]) else float(vals[1]),
+            "ema120": None if pd.isna(vals[2]) else float(vals[2]),
+            "atr14": None if pd.isna(vals[3]) else float(vals[3])
+        })
+    return rows
+
+def review_id(s, is_shadow=False):
+    return "|".join([s["sym"], s["tf"], s["dir"], s["type"], str(int(s.get("sent_ts") or s.get("anchor") or 0)), "shadow" if is_shadow else "live"])
+
+def review_start(st, s, d, is_shadow=False, reasons=None):
+    if d is None or len(d) == 0: return
+    rid = review_id(s, is_shadow)
+    records = st.setdefault("kline_review", [])
+    if any(x.get("id") == rid for x in records): return
+    rows = review_pack(d)
+    sig_ts = int(s.get("sent_ts") or s.get("anchor") or d.ts.iloc[-1])
+    records.append({
+        "id": rid, "sym": s["sym"], "tf": s["tf"], "dir": s["dir"], "type": s["type"],
+        "category": "shadow" if is_shadow else "live", "reasons": list(reasons or []),
+        "score": int(s.get("score", 0)), "signal_ts": sig_ts,
+        "created_at": int(time.time()), "entry": float(s.get("entry", 0)),
+        "sl": float(s.get("sl", 0)), "tp": float(s.get("tp", 0)),
+        "rr": float(s.get("rr", 0) or 0), "status": "ACTIVE",
+        "pre": rows[-100:], "post": []
+    })
+    st["kline_review"] = records[-300:]
+
+def review_update(st, s, d, is_shadow=False):
+    rid = review_id(s, is_shadow)
+    item = next((x for x in st.get("kline_review", []) if x.get("id") == rid), None)
+    if item is None:
+        review_start(st, s, d, is_shadow, s.get("reasons", []))
+        item = next((x for x in st.get("kline_review", []) if x.get("id") == rid), None)
+    if item is None: return
+    known = {int(x["ts"]) for x in item.get("post", [])}
+    packed = review_pack(d)
+    new_rows = [x for x in packed if int(x["ts"]) > int(item["signal_ts"]) and int(x["ts"]) not in known]
+    item.setdefault("post", []).extend(new_rows)
+    item["post"] = item["post"][-200:]
+
+def review_finish(st, s, result, is_shadow=False):
+    rid = review_id(s, is_shadow)
+    item = next((x for x in st.get("kline_review", []) if x.get("id") == rid), None)
+    if item:
+        item["status"] = result
+        item["closed_at"] = int(time.time())
+        item["closed_ts"] = int(time.time() * 1000)
+
+def write_review_export(st):
+    payload = {
+        "format": "okx_kline_review_v1",
+        "updated_at": int(time.time()),
+        "description": "Up to 100 closed candles before each signal plus subsequent tracked closed candles; OHLCV, EMA20/60/120 and ATR14.",
+        "records": st.get("kline_review", [])
+    }
+    with open("kline_review_export.json.tmp", "w", encoding="utf8") as f:
+        json.dump(payload, f, ensure_ascii=False, separators=(",", ":"))
+    os.replace("kline_review_export.json.tmp", "kline_review_export.json")
+
 def sdk(sym, tf, side, typ): return f"{sym}|{tf}|{side}|{typ}"
 
 # 精确判断影子单是否已存在
@@ -291,7 +359,9 @@ def rec_shadow(st, sym, tf, side, typ, p, sl, tp, reasons, d, score):
     if key in cool and bars_since(d, int(cool[key])) < 12: return
     if abs(p - sl) < 1e-12 or abs(p - tp) < 1e-12: return
     a_now = atr(d).iloc[-1]
-    st.setdefault("shadow", []).append({"sym": sym, "tf": tf, "dir": side, "type": typ, "reasons": list(reasons), "entry": float(p), "sl": float(sl), "tp": float(tp), "orig_sl": float(sl), "score": int(score), "ts": int(time.time()), "sent_ts": int(d.ts.iloc[-1]), "a": float(a_now) if not pd.isna(a_now) else 0.0})
+    shadow = {"sym": sym, "tf": tf, "dir": side, "type": typ, "reasons": list(reasons), "entry": float(p), "sl": float(sl), "tp": float(tp), "orig_sl": float(sl), "score": int(score), "ts": int(time.time()), "sent_ts": int(d.ts.iloc[-1]), "a": float(a_now) if not pd.isna(a_now) else 0.0}
+    st.setdefault("shadow", []).append(shadow)
+    review_start(st, shadow, d, True, reasons)
     cool[key] = int(d.ts.iloc[-1])
 
 def post(txt):
@@ -325,6 +395,8 @@ def clean(st):
     for k in ["sent", "cool", "shadow_cool"]: st[k] = {k2: v for k2, v in st.get(k, {}).items() if is_keep(v)}
     kc = int(time.time()) - KEEP_RESULT_DAYS * 86400
     st["results"] = [r for r in st.get("results", []) if r.get("ts", 0) >= kc]
+    kr_cut = int(time.time()) - 30 * 86400
+    st["kline_review"] = [r for r in st.get("kline_review", []) if r.get("status") == "ACTIVE" or r.get("closed_at", r.get("created_at", 0)) >= kr_cut][-300:]
 
 def daily_report(st):
     n = datetime.now(timezone.utc); today = n.strftime("%Y-%m-%d")
@@ -585,6 +657,8 @@ def send_signal(st, s):
         s["alert_ts"], s["be_sent"] = int(time.time() * 1000), False
         if key not in {sdk(x.get("sym",""), x.get("tf",""), x.get("dir",""), x.get("type","")) for x in st.get("live", [])}:
             st.setdefault("live", []).append({k: s[k] for k in ("sym","tf","dir","type","entry","sl","tp","score","rr","hi","lo","sent_ts","alert_ts","be_sent") if k in s})
+            review_data = candles(s["sym"], TF[s["tf"]][0], TF[s["tf"]][1])
+            review_start(st, s, review_data, False)
         return True
     return False
 
@@ -597,7 +671,8 @@ def check_live(st, is_shadow=False):
         if d is None: keep.append(s); continue
         f = d[d.ts > int(s.get("sent_ts") or s.get("anchor") or d.ts.iloc[-1])]
         if len(f) == 0: keep.append(s); continue
-        
+        review_update(st, s, d, is_shadow)
+
         sl, tp, side, typ, ent, tp_v = s["sl"], s["tp"], s["dir"], s.get("type",""), s.get("entry",0) or 0, s.get("tp",0) or 0
         res_status = None
         for _, r in f.iterrows():
@@ -631,6 +706,7 @@ def check_live(st, is_shadow=False):
                     "mfe_pct": round(min(mfe_pct,1.0)*100,1), "mae": round((_mae_p / ent if ent else 0)*100,2), "mae_pct": round(min(_mae_p / _risk, 1.0)*100,1) if _risk>0 else 0,
                     "shadow": True, "reasons": s.get("reasons", [])
                 })
+            review_finish(st, s, res_status if res_status in ("LOSS", "WIN") else "TIMEOUT", is_shadow)
             continue
         keep.append(s)
     st[pool_key] = keep[-MAX_LIVE:]
@@ -641,7 +717,10 @@ def scan():
     check_live(st, False); check_live(st, True)
     save_state(st); daily_report(st)
     ss = coins()
-    if not ss: save_state(st); return
+    if not ss:
+        save_state(st)
+        write_review_export(st)
+        return
 
     btc_dir = get_btc_direction()
     vol_status = get_btc_vol_status()
@@ -693,6 +772,8 @@ def scan():
         save_state(st)
         log(f"[{tf}] hits {len(hits)} sent {cnt}")
 
+    write_review_export(st)
+    save_state(st)
     print(now_bj().strftime("%H:%M:%S"), "完成")
 
 if __name__ == "__main__": scan()
