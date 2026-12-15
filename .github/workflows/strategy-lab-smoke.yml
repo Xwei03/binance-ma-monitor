@@ -36,10 +36,10 @@ jobs:
           else
             MINUTE="$(date -u +%M)"
             HOUR="$(date -u +%H)"
-            if [ "$MINUTE" != "05" ]; then
-              echo "Unexpected scheduled minute: $MINUTE"
-              exit 1
-            fi
+            case "$MINUTE" in
+              05|20|35|50) ;;
+              *) echo "Unexpected scheduled minute: $MINUTE"; exit 1 ;;
+            esac
             TF="15m"
             if [ "$MINUTE" = "05" ]; then
               TF="$TF,1h"
