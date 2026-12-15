@@ -9,7 +9,8 @@ from datetime import datetime, timezone
 import websocket
 
 BASE = "wss://fstream.binance.com/market/stream"
-INTERVALS = ("1h", "1d")
+HOURLY_INTERVALS = ("1h",)
+DAILY_INTERVAL = "1d"
 VOLUME_THRESHOLD_USDT = 10_000_000
 DISCOVERY_SECONDS = 8
 TICKER_WAIT_SECONDS = 12
@@ -143,7 +144,7 @@ def fetch_ticker_batch(batch_id, symbols):
     }
 
 
-def test_kline_batch(batch_id, streams):
+def test_kline_batch(batch_id, streams, active_intervals):
     expected = set(streams)
     received = {}
     errors = []
@@ -184,7 +185,7 @@ def test_kline_batch(batch_id, streams):
                     continue
                 symbol = data.get("s") or k.get("s")
                 interval = k.get("i")
-                if not symbol or interval not in INTERVALS:
+                if not symbol or interval not in active_intervals:
                     continue
                 if stream != f"{symbol.lower()}@kline_{interval}":
                     continue
@@ -224,8 +225,12 @@ def test_kline_batch(batch_id, streams):
 
 
 def main():
-    started = utc_now()
-    print(f"Hourly Binance volume-filtered kline test started: {started}")
+    started_dt = datetime.now(timezone.utc)
+    started = started_dt.isoformat()
+    # The hourly workflow runs once per hour at minute 17 UTC. Include the
+    # native Binance daily kline only in the 00:00 UTC run, once per UTC day.
+    active_intervals = HOURLY_INTERVALS + ((DAILY_INTERVAL,) if started_dt.hour == 0 else ())
+    print(f"Binance volume-filtered kline test started: {started}; intervals={active_intervals}")
 
     symbols, raw_items = discover_symbols()
     print(f"Discovered {len(symbols)} USD-M USDT perpetual symbols.")
@@ -266,14 +271,14 @@ def main():
     kline_streams = [
         f"{symbol.lower()}@kline_{interval}"
         for symbol in eligible
-        for interval in INTERVALS
+        for interval in active_intervals
     ]
     kline_batches = list(chunks(kline_streams, MAX_STREAMS_PER_CONNECTION))
     kline_results = []
     if kline_batches:
         with concurrent.futures.ThreadPoolExecutor(max_workers=min(8, len(kline_batches))) as pool:
             futures = [
-                pool.submit(test_kline_batch, i + 1, batch)
+                pool.submit(test_kline_batch, i + 1, batch, active_intervals)
                 for i, batch in enumerate(kline_batches)
             ]
             for future in concurrent.futures.as_completed(futures):
@@ -285,7 +290,7 @@ def main():
         received_streams.update(result["received_streams"])
 
     interval_coverage = {}
-    for interval in INTERVALS:
+    for interval in active_intervals:
         received_symbols = sorted(
             value["symbol"]
             for value in received_streams.values()
@@ -315,7 +320,7 @@ def main():
         "ticker_missing_symbols": ticker_missing,
         "eligible_symbol_count": len(eligible),
         "eligible_symbols": eligible,
-        "intervals": list(INTERVALS),
+        "intervals": list(active_intervals),
         "expected_kline_stream_count": expected_klines,
         "received_kline_stream_count": received_klines,
         "kline_coverage_percent": round(100 * received_klines / expected_klines, 2)
@@ -334,14 +339,15 @@ def main():
             "window. Missing ticker responses are reported separately; do not "
             "treat a partial ticker universe as a complete market scan. Kline "
             "coverage is checked only for symbols whose ticker q was observed "
-            "and met the threshold."
+            "and met the threshold. The 1h stream is checked hourly; the native 1d stream "
+            "is checked only in the 00:17 UTC workflow run, once per UTC day."
         ),
     }
 
     with open(REPORT_PATH, "w", encoding="utf-8") as f:
         json.dump(report, f, ensure_ascii=False, indent=2)
 
-    print("\n===== HOURLY COVERAGE SUMMARY =====")
+    print("\n===== BINANCE KLINE COVERAGE SUMMARY =====")
     print(f"USD-M USDT perpetual universe: {len(symbols)}")
     print(f"24h ticker coverage: {len(ticker_map)}/{len(symbols)}")
     print(f"Eligible >= 10,000,000 USDT: {len(eligible)}")
