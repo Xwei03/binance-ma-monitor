@@ -30,6 +30,7 @@ COLUMNS = ["open_ms","open","high","low","close","volume","close_ms","quote_volu
 DATA = Path("strategy_lab/data")
 HISTORY = Path("strategy_lab/history")
 LIVE = Path("strategy_lab/live")
+DAILY_ARCHIVES = Path("strategy_lab/daily_archive")
 OUT = Path("strategy_lab/results")
 
 def utc_now():
@@ -156,13 +157,13 @@ def ensure_history(symbol):
     return {"symbol":symbol, "status":"downloaded", "bars":len(data), "errors":errors}
 
 def fetch_recent_daily_archives(symbol):
-    (LIVE / "archives").mkdir(parents=True, exist_ok=True)
+    DAILY_ARCHIVES.mkdir(parents=True, exist_ok=True)
     now = utc_now()
     reports = []
     # Daily archive is published the following day; retry the last three complete UTC days.
     for offset in (1, 2, 3):
         day = (now - timedelta(days=offset)).replace(hour=0, minute=0, second=0, microsecond=0)
-        dest = LIVE / "archives" / f"{symbol}_{day:%Y-%m-%d}.csv"
+        dest = DAILY_ARCHIVES / f"{symbol}_{day:%Y-%m-%d}.csv"
         if dest.exists():
             continue
         try:
@@ -275,7 +276,7 @@ def collect(target_close_ms):
         hp = HISTORY / f"{symbol}_15m.csv"
         if hp.exists():
             frames.append(pd.read_csv(hp))
-        for ap in (LIVE / "archives").glob(f"{symbol}_*.csv"):
+        for ap in DAILY_ARCHIVES.glob(f"{symbol}_*.csv"):
             frames.append(pd.read_csv(ap))
         lp = LIVE / f"{symbol}_15m.csv"
         if lp.exists():
