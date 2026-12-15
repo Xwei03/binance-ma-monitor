@@ -97,13 +97,13 @@ jobs:
               close = now.replace(minute=0) + timedelta(minutes=minute)
           else:
               m = now.minute
-              if 5 <= m <= 9:
+              if 5 <= m <= 12:
                   close = now.replace(minute=15)
-              elif 20 <= m <= 24:
+              elif 20 <= m <= 27:
                   close = now.replace(minute=30)
-              elif 35 <= m <= 39:
+              elif 35 <= m <= 42:
                   close = now.replace(minute=45)
-              elif 50 <= m <= 54:
+              elif 50 <= m <= 57:
                   close = now.replace(minute=0) + timedelta(hours=1)
               else:
                   raise SystemExit(f"Scheduled run arrived outside its safe pre-close window: {now.isoformat()}")
