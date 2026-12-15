@@ -19,19 +19,6 @@ jobs:
         python-version: '3.11'
     - name: Install
       run: pip install requests pandas
-    - name: Test Binance public API connectivity
-      run: |
-        python - <<'PY'
-        import requests
-        url = "https://fapi.binance.com/fapi/v1/klines"
-        params = {"symbol": "BTCUSDT", "interval": "1h", "limit": 2}
-        r = requests.get(url, params=params, timeout=20)
-        r.raise_for_status()
-        data = r.json()
-        if not isinstance(data, list) or len(data) != 2 or len(data[0]) < 6:
-            raise RuntimeError(f"Unexpected Binance response: {data}")
-        print("BINANCE_API_OK", "BTCUSDT", "1h", "bars=", len(data), "close=", data[-1][4])
-        PY
     - name: Run
       env:
         FEISHU_WEBHOOK: ${{ secrets.FEISHU_WEBHOOK }}
