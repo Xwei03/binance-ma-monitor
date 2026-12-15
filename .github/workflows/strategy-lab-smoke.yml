@@ -1,64 +1,147 @@
-name: Strategy Lab Independent Timeframe Tests
+name: Strategy Lab - Binance Real Market Tests
 
 on:
   schedule:
-    # Production runs at :00. Start the lab at :05, :20, :35 and :50.
-    # A single cron avoids duplicate workflow launches at overlapping boundaries.
-    - cron: '5,20,35,50 * * * *'
+    # Start listening five minutes before each 15m close.
+    # The collector waits for the closed candle, then waits until close + 5m to test.
+    - cron: '10,25,40,55 * * * *'
   workflow_dispatch:
 
 concurrency:
-  group: strategy-lab-scheduled
+  group: strategy-lab-market-data
   cancel-in-progress: false
 
 permissions:
   contents: read
 
 jobs:
-  strategy-test:
+  market-tests:
     runs-on: ubuntu-latest
-    timeout-minutes: 15
+    timeout-minutes: 60
     steps:
-      - uses: actions/checkout@v4
+      - name: Checkout isolated strategy branch
+        uses: actions/checkout@v4
         with:
           ref: strategy-lab
-      - uses: actions/setup-python@v5
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
         with:
           python-version: "3.11"
-      - name: Install dependencies
+
+      - name: Install research and WebSocket dependencies
         run: python -m pip install --disable-pip-version-check -r strategy_lab/requirements.txt
-      - name: Select all timeframes due at this UTC boundary
-        id: select
+
+      - name: Discover current USD-M USDT perpetual universe
+        id: discover
+        run: python strategy_lab/binance_data.py discover
+
+      - name: Restore historical market data cache
+        id: history-cache
+        uses: actions/cache/restore@v4
+        with:
+          path: strategy_lab/history
+          key: strategy-lab-history-v1-\${{ hashFiles('strategy_lab/universe.txt') }}
+          restore-keys: |
+            strategy-lab-history-v1-
+
+      - name: Restore recent live candle cache
+        id: live-cache
+        uses: actions/cache/restore@v4
+        with:
+          path: strategy_lab/live
+          key: strategy-lab-live-v1-\${{ github.run_id }}
+          restore-keys: |
+            strategy-lab-live-v1-
+
+      - name: Select next candle close and due strategy timeframes
+        id: target
         shell: bash
         run: |
-          if [ "${{ github.event_name }}" = "workflow_dispatch" ]; then
-            TF="15m,1h,4h,1d"
-          else
-            MINUTE="$(date -u +%M)"
-            HOUR="$(date -u +%H)"
-            case "$MINUTE" in
-              05|20|35|50) ;;
-              *) echo "Unexpected scheduled minute: $MINUTE"; exit 1 ;;
-            esac
-            TF="15m"
-            if [ "$MINUTE" = "05" ]; then
-              TF="$TF,1h"
-              if [ $((10#$HOUR % 4)) -eq 0 ]; then
-                TF="$TF,4h"
-              fi
-              if [ "$HOUR" = "00" ]; then
-                TF="$TF,1d"
-              fi
-            fi
-          fi
-          echo "timeframes=$TF" >> "$GITHUB_OUTPUT"
-          echo "Selected due timeframes: $TF"
-      - name: Run due timeframe tests
-        run: python strategy_lab/run_tests.py --timeframes "${{ steps.select.outputs.timeframes }}"
-      - uses: actions/upload-artifact@v4
-        if: always()
+          python - <<'PY' >> "$GITHUB_OUTPUT"
+          import os
+          from datetime import datetime, timedelta, timezone
+          now = datetime.now(timezone.utc).replace(second=0, microsecond=0)
+          if os.environ.get("GITHUB_EVENT_NAME") == "workflow_dispatch":
+              minute = (now.minute // 15 + 1) * 15
+              close = now.replace(minute=0) + timedelta(minutes=minute)
+          else:
+              m = now.minute
+              if 10 <= m <= 13:
+                  close = now.replace(minute=15)
+              elif 25 <= m <= 28:
+                  close = now.replace(minute=30)
+              elif 40 <= m <= 43:
+                  close = now.replace(minute=45)
+              elif 55 <= m <= 59:
+                  close = now.replace(minute=0) + timedelta(hours=1)
+              else:
+                  raise SystemExit(f"Scheduled run arrived outside its safe pre-close window: {now.isoformat()}")
+          tf = ["15m"]
+          if close.minute == 0:
+              tf.append("1h")
+              if close.hour % 4 == 0:
+                  tf.append("4h")
+              if close.hour == 0:
+                  tf.append("1d")
+          print(f"target_close_ms={int(close.timestamp() * 1000)}")
+          print(f"timeframes={','.join(tf)}")
+          print(f"target_close_utc={close.isoformat()}")
+          PY
+        env:
+          GITHUB_EVENT_NAME: \${{ github.event_name }}
+
+      - name: Collect verified closed Binance candles and wait until close plus five minutes
+        id: collect
+        run: |
+          python strategy_lab/binance_data.py collect --target-close-ms "\${{ steps.target.outputs.target_close_ms }}"
+
+      - name: Save historical cache when the eligible universe changes
+        if: always() && steps.discover.outcome == 'success' && steps.history-cache.outputs.cache-hit != 'true'
+        uses: actions/cache/save@v4
         with:
-          name: strategy-lab-${{ steps.select.outputs.timeframes }}-${{ github.run_id }}
-          path: strategy_lab/results/strategy_lab_report.json
+          path: strategy_lab/history
+          key: strategy-lab-history-v1-\${{ hashFiles('strategy_lab/universe.txt') }}
+
+      - name: Run A/B/C on each eligible symbol and due timeframe
+        id: backtest
+        if: steps.collect.outcome == 'success'
+        run: |
+          python strategy_lab/run_tests.py --timeframes "\${{ steps.target.outputs.timeframes }}"
+
+      - name: Save rolling live candle cache
+        if: always() && steps.collect.outcome == 'success'
+        uses: actions/cache/save@v4
+        with:
+          path: strategy_lab/live
+          key: strategy-lab-live-v1-\${{ github.run_id }}
+
+      - name: Mark incomplete data as an incomplete run
+        if: always() && steps.backtest.outcome == 'success'
+        run: |
+          python - <<'PY'
+          import json, pathlib, sys
+          p=pathlib.Path("strategy_lab/results/collection_report.json")
+          if not p.exists():
+              print("Missing collection report.")
+              sys.exit(1)
+          r=json.loads(p.read_text())
+          print("Eligible symbols:", len(r.get("eligible_symbols", [])))
+          print("Missing target bars:", len(r.get("missing_target_symbols", [])))
+          print("Insufficient history:", len(r.get("insufficient_history_symbols", [])))
+          if not r.get("complete", False):
+              print("INCOMPLETE: results are partial and must not be treated as full-market results.")
+              sys.exit(1)
+          PY
+
+      - name: Upload strategy and data-quality reports
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: strategy-lab-real-\${{ github.run_id }}
+          path: |
+            strategy_lab/results/strategy_lab_report.json
+            strategy_lab/results/collection_report.json
+            strategy_lab/universe.json
           if-no-files-found: warn
           retention-days: 30
