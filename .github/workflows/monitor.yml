@@ -32,6 +32,13 @@ jobs:
         git commit -m "state: $(date -u +%Y-%m-%dT%H:%M:%SZ)" || echo "nothing to commit"
         git pull --rebase --autostash || true
         git push || echo "PUSH FAILED"
+    - name: Upload K-line review ZIP
+      uses: actions/upload-artifact@v4
+      with:
+        name: okx-kline-review-${{ github.run_id }}
+        path: kline_review_export.json
+        if-no-files-found: warn
+        retention-days: 30
     - name: Notify on failure
       if: failure()
       run: |
