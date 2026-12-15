@@ -36,8 +36,10 @@ jobs:
       - name: Install research and WebSocket dependencies
         run: python -m pip install --disable-pip-version-check -r strategy_lab/requirements.txt
 
-      - name: Validate unified collector and strategy syntax
-        run: python -m py_compile strategy_lab/binance_data.py strategy_lab/run_tests.py
+      - name: Validate unified collector, strategy logic and no-lookahead alignment
+        run: |
+          python -m py_compile strategy_lab/binance_data.py strategy_lab/run_tests.py strategy_lab/self_test.py
+          python strategy_lab/self_test.py
 
       - name: Discover current USD-M USDT perpetual universe
         id: discover
