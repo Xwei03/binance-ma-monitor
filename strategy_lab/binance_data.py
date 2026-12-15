@@ -20,12 +20,14 @@ import websocket
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
-import binance_ws_hourly_test as market
 BASE = "wss://fstream.binance.com/market/stream"
 ARCHIVE = "https://data.binance.vision/data/futures/um"
 THRESHOLD = 10_000_000
 MONTHS = 6
 MAX_STREAMS = 800
+DISCOVERY_SECONDS = 8
+TICKER_WAIT_SECONDS = 12
+CONNECT_ATTEMPTS = 3
 COLUMNS = ["open_ms","open","high","low","close","volume","close_ms","quote_volume","trades","taker_base","taker_quote","ignore"]
 DATA = Path("strategy_lab/data")
 HISTORY = Path("strategy_lab/history")
@@ -90,12 +92,99 @@ def day_url(symbol, day):
     name = f"{symbol}-15m-{ds}.zip"
     return f"{ARCHIVE}/daily/klines/{symbol}/15m/{name}"
 
+
+def chunks(items, size):
+    for i in range(0, len(items), size):
+        yield items[i:i + size]
+
+
+def discover_symbols():
+    url = BASE + "?streams=!markPrice@arr@1s"
+    print("Discovering Binance USD-M USDT perpetuals...")
+    ws = websocket.create_connection(url, timeout=10)
+    ws.settimeout(2)
+    symbols = set()
+    raw_items = 0
+    deadline = time.time() + DISCOVERY_SECONDS
+    try:
+        while time.time() < deadline:
+            try:
+                msg = json.loads(ws.recv())
+            except websocket.WebSocketTimeoutException:
+                continue
+            payload = msg.get("data", msg) if isinstance(msg, dict) else msg
+            if isinstance(payload, dict):
+                payload = [payload]
+            if not isinstance(payload, list):
+                continue
+            raw_items += len(payload)
+            for item in payload:
+                if not isinstance(item, dict):
+                    continue
+                symbol = item.get("s")
+                if (item.get("st") == 1 and isinstance(symbol, str)
+                        and symbol.endswith("USDT") and "_" not in symbol):
+                    symbols.add(symbol.upper())
+    finally:
+        ws.close()
+    if not symbols:
+        raise RuntimeError("No USD-M USDT symbols discovered from Binance mark-price stream.")
+    return sorted(symbols), raw_items
+
+
+def fetch_ticker_batch(batch_id, symbols):
+    expected = {f"{s.lower()}@ticker": s for s in symbols}
+    latest, errors = {}, []
+    for attempt in range(1, CONNECT_ATTEMPTS + 1):
+        remaining = set(expected) - set(latest)
+        if not remaining:
+            break
+        ws = None
+        try:
+            ws = websocket.create_connection(BASE, timeout=10)
+            ws.settimeout(2)
+            ws.send(json.dumps({"method":"SUBSCRIBE","params":sorted(remaining),"id":batch_id*10+attempt}))
+            deadline = time.time() + TICKER_WAIT_SECONDS
+            while time.time() < deadline and set(expected) - set(latest):
+                try:
+                    msg = json.loads(ws.recv())
+                except websocket.WebSocketTimeoutException:
+                    continue
+                if not isinstance(msg, dict) or msg.get("code") is not None:
+                    if isinstance(msg, dict) and msg.get("code") is not None:
+                        errors.append(str(msg))
+                    continue
+                stream, data = msg.get("stream"), msg.get("data", {})
+                if stream not in expected or not isinstance(data, dict) or data.get("e") != "24hrTicker":
+                    continue
+                try:
+                    quote_volume = float(data.get("q", "nan"))
+                except (TypeError, ValueError):
+                    continue
+                if pd.notna(quote_volume):
+                    latest[stream] = {
+                        "symbol":expected[stream],
+                        "quote_volume_24h_usdt":quote_volume,
+                        "event_time":data.get("E")
+                    }
+        except Exception as exc:
+            errors.append(f"{type(exc).__name__}: {exc}")
+            print(f"Ticker batch {batch_id}: {errors[-1]}")
+        finally:
+            if ws is not None:
+                try: ws.close()
+                except Exception: pass
+        if set(expected)-set(latest) and attempt < CONNECT_ATTEMPTS:
+            time.sleep(attempt*2)
+    missing = sorted(expected[s] for s in set(expected)-set(latest))
+    return {"batch":batch_id,"tickers":latest,"missing_symbols":missing,"errors":errors}
+
 def discover():
-    symbols, raw_count = market.discover_symbols()
-    batches = list(market.chunks(symbols, market.MAX_STREAMS_PER_CONNECTION))
+    symbols, raw_count = discover_symbols()
+    batches = list(chunks(symbols, MAX_STREAMS))
     ticker_results = []
     with concurrent.futures.ThreadPoolExecutor(max_workers=min(8, max(1, len(batches)))) as pool:
-        futures = [pool.submit(market.fetch_ticker_batch, i + 1, b) for i, b in enumerate(batches)]
+        futures = [pool.submit(fetch_ticker_batch, i + 1, b) for i, b in enumerate(batches)]
         for f in concurrent.futures.as_completed(futures):
             ticker_results.append(f.result())
     ticker_map = {}
@@ -237,7 +326,7 @@ def listen_batch(batch_id, symbols, target_close_ms):
 def collect(target_close_ms):
     universe = json.loads((DATA.parent / "universe.json").read_text(encoding="utf-8"))
     symbols = universe["eligible_symbols"]
-    batches = list(market.chunks(symbols, MAX_STREAMS))
+    batches = list(chunks(symbols, MAX_STREAMS))
     # Start live listeners first so archive backfill cannot make us miss the candle close.
     with concurrent.futures.ThreadPoolExecutor(max_workers=min(8, max(1,len(batches)))) as ws_pool:
         ws_futures = [ws_pool.submit(listen_batch, i+1, b, target_close_ms) for i,b in enumerate(batches)]
