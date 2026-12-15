@@ -26,10 +26,16 @@ def synthetic_15m(n=32000, seed=20261216):
         "close":close,"volume":rng.lognormal(8.0,0.6,n)*(1+np.minimum(np.abs(ret)/0.002,2))
     })
 
-def load_base():
+def load_base(allow_synthetic=False):
     files = sorted(DATA.glob("*.csv"))
     if not files:
-        return synthetic_15m(), "synthetic_15m"
+        if allow_synthetic:
+            return synthetic_15m(), "synthetic_15m"
+        raise RuntimeError(
+            "No real market data found in strategy_lab/data/. "
+            "Synthetic data is disabled for scheduled tests; "
+            "use --allow-synthetic only for a software smoke test."
+        )
     # One canonical 15m source avoids mixing symbols or timeframes. Filename should identify symbol.
     f = next((p for p in files if p.stem.lower().endswith(("_15m","-15m"))), None)
     if f is None:
@@ -131,6 +137,8 @@ def backtest(x, pair):
 def main():
     parser=argparse.ArgumentParser()
     parser.add_argument("--timeframes",default="15m,1h,4h,1d",help="Comma-separated timeframes to backtest")
+    parser.add_argument("--allow-synthetic",action="store_true",
+                        help="Explicitly allow synthetic data for a software smoke test only")
     args=parser.parse_args()
     selected=[v.strip() for v in args.timeframes.split(",") if v.strip()]
     unknown=set(selected)-set(RULES)
@@ -139,7 +147,7 @@ def main():
     if not selected:
         raise ValueError("At least one timeframe must be selected.")
     OUT.mkdir(parents=True,exist_ok=True)
-    base,mode=load_base()
+    base,mode=load_base(args.allow_synthetic)
     frames={tf:aggregate(base,rule) for tf,rule in RULES.items()}
     higher_map={"15m":["1h","4h","1d"],"1h":["4h","1d"],"4h":["1d"],"1d":[]}
     report={"mode":mode,"source_timeframe":"15m","timeframes":{},
