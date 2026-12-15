@@ -135,6 +135,7 @@ jobs:
       - name: Save historical cache when the eligible universe changes
         if: always() && steps.discover.outcome == 'success' && steps.history-cache.outputs.cache-hit != 'true'
         uses: actions/cache/save@v4
+        continue-on-error: true
         with:
           path: strategy_lab/history
           key: strategy-lab-history-v1-${{ steps.cache-clock.outputs.month }}-${{ steps.cache-clock.outputs.history_refresh }}-${{ hashFiles('strategy_lab/universe.txt') }}
@@ -142,6 +143,7 @@ jobs:
       - name: Save recent daily archive cache once per UTC hour
         if: always() && steps.collect.outcome == 'success' && steps.daily-cache.outputs.cache-hit != 'true'
         uses: actions/cache/save@v4
+        continue-on-error: true
         with:
           path: strategy_lab/daily_archive
           key: strategy-lab-daily-v1-${{ steps.cache-clock.outputs.hour }}
