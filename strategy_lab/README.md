@@ -8,6 +8,7 @@ This research system runs from the `strategy-lab` branch. The workflow definitio
 - Do not modify `monitor.py`, the production `monitor.yml`, `bus_state.json`, production caches, or Feishu settings.
 - No Feishu webhook, no messages, no exchange account, and no orders.
 - The lab uses public Binance market data only.
+- One unified workflow performs symbol discovery, rolling-24h quote-volume filtering, K-line collection, A/B/C backtests and report upload. The old standalone hourly/daily WebSocket test workflows and helper script have been retired.
 - The formal monitor continues to use its existing external alarm/manual trigger at the hour. The lab is scheduled separately and must not alter that schedule.
 
 ## Universe
@@ -22,13 +23,13 @@ This research system runs from the `strategy-lab` branch. The workflow definitio
 - Recent complete UTC days: daily archive ZIPs, retried until published.
 - Latest candle: Binance USD-M market WebSocket `@kline_15m`; only events with `k.x == true` are accepted.
 - Every run starts before the target candle close and evaluates after the close plus five minutes.
-- 1h, 4h and 1d bars are aggregated from closed 15m bars. No unfinished higher-timeframe candle is used.
+- 1h, 4h and 1d bars are aggregated from closed 15m bars. Higher-timeframe filters are matched by candle close time, so an unfinished higher-timeframe candle cannot leak into a signal.
 - Per-symbol history, live updates, missing bars and coverage are kept separate; symbols are never concatenated into one price series.
 - The current eligible universe is applied to historical data. This creates survivorship bias and must be stated when interpreting results.
 
 ## Schedule
 
-The lab listens ahead of the candle close and tests at UTC minutes `:05`, `:20`, `:35`, and `:50`.
+The single workflow starts listening ahead of each 15m close and completes evaluation five minutes after the close, at UTC minutes `:05`, `:20`, `:35`, and `:50`.
 - Every slot: 15m.
 - UTC `:05` slot: also 1h.
 - Every fourth UTC hour at `:05`: also 4h.
