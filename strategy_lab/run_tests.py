@@ -1,68 +1,64 @@
 #!/usr/bin/env python3
-"""Isolated 15m/1h/4h/1d strategy research harness."""
+"""Multi-symbol, multi-timeframe strategy lab. Real closed Binance candles by default."""
 from __future__ import annotations
-import json
 import argparse
+import json
 from pathlib import Path
 import numpy as np
 import pandas as pd
 
-OUT = Path("strategy_lab/results")
-DATA = Path("strategy_lab/data")
-FEE, SLIPPAGE, ATR_N, HOLD_BARS = 0.0005, 0.0002, 14, 24
-RULES = {"15m":"15min", "1h":"1h", "4h":"4h", "1d":"1D"}
+OUT=Path("strategy_lab/results")
+DATA=Path("strategy_lab/data")
+FEE,SLIPPAGE,ATR_N,HOLD_BARS=0.0005,0.0002,14,24
+RULES={"15m":"15min","1h":"1h","4h":"4h","1d":"1D"}
+HIGHER={"15m":["1h","4h","1d"],"1h":["4h","1d"],"4h":["1d"],"1d":[]}
+VARIANTS=("A_breakout_baseline","B_breakout_volume_mtf","C_squeeze_early_watch")
 
-def synthetic_15m(n=32000, seed=20261216):
-    rng = np.random.default_rng(seed)
-    regime = np.resize(np.array([0.000035,0.00012,-0.000025,-0.00013,0.0,0.00016]), n)
-    vol = np.resize(np.array([0.0008,0.0012,0.0009,0.0013,0.00055,0.0015]), n)
-    ret = regime + rng.normal(0, vol, n)
-    close = 40000*np.exp(np.cumsum(ret))
-    op = np.r_[close[0], close[:-1]]
-    wick = np.abs(rng.normal(0.00055,0.00025,n))*close
-    return pd.DataFrame({
-        "timestamp":pd.date_range("2025-01-01",periods=n,freq="15min",tz="UTC"),
-        "open":op,"high":np.maximum(op,close)+wick,"low":np.minimum(op,close)-wick,
-        "close":close,"volume":rng.lognormal(8.0,0.6,n)*(1+np.minimum(np.abs(ret)/0.002,2))
-    })
+def synthetic_15m(n=32000,seed=20261216):
+    rng=np.random.default_rng(seed)
+    regime=np.resize(np.array([.000035,.00012,-.000025,-.00013,0,.00016]),n)
+    vol=np.resize(np.array([.0008,.0012,.0009,.0013,.00055,.0015]),n)
+    ret=regime+rng.normal(0,vol,n)
+    close=40000*np.exp(np.cumsum(ret)); op=np.r_[close[0],close[:-1]]
+    wick=np.abs(rng.normal(.00055,.00025,n))*close
+    return pd.DataFrame({"timestamp":pd.date_range("2025-01-01",periods=n,freq="15min",tz="UTC"),
+      "open":op,"high":np.maximum(op,close)+wick,"low":np.minimum(op,close)-wick,
+      "close":close,"volume":rng.lognormal(8,.6,n)*(1+np.minimum(np.abs(ret)/.002,2))})
 
-def load_base(allow_synthetic=False):
-    files = sorted(DATA.glob("*.csv"))
-    if not files:
-        if allow_synthetic:
-            return synthetic_15m(), "synthetic_15m"
-        raise RuntimeError(
-            "No real market data found in strategy_lab/data/. "
-            "Synthetic data is disabled for scheduled tests; "
-            "use --allow-synthetic only for a software smoke test."
-        )
-    # One canonical 15m source avoids mixing symbols or timeframes. Filename should identify symbol.
-    f = next((p for p in files if p.stem.lower().endswith(("_15m","-15m"))), None)
-    if f is None:
-        raise ValueError("Place one verified 15m CSV in strategy_lab/data/; filename must end in _15m.csv.")
-    d = pd.read_csv(f)
-    required = ["timestamp","open","high","low","close","volume"]
-    if not set(required).issubset(d.columns):
-        raise ValueError("CSV columns required: "+",".join(required))
-    d["timestamp"] = pd.to_datetime(d.timestamp,utc=True)
-    for c in required[1:]:
-        d[c] = pd.to_numeric(d[c],errors="coerce")
-    d = d.dropna(subset=required).sort_values("timestamp").drop_duplicates("timestamp").reset_index(drop=True)
-    if len(d)<500:
-        raise ValueError("Need at least 500 clean 15m candles.")
-    return d, "historical_csv_15m"
+def load_bases(allow_synthetic=False):
+    bases={}; skipped={}
+    for f in sorted(DATA.glob("*_15m.csv")):
+        symbol=f.stem[:-4].upper()
+        try:
+            d=pd.read_csv(f)
+            req=["timestamp","open","high","low","close","volume"]
+            if not set(req).issubset(d.columns):
+                skipped[symbol]="missing required columns"; continue
+            d["timestamp"]=pd.to_datetime(d.timestamp,utc=True,errors="coerce")
+            for c in req[1:]: d[c]=pd.to_numeric(d[c],errors="coerce")
+            d=d.dropna(subset=req).sort_values("timestamp").drop_duplicates("timestamp").reset_index(drop=True)
+            # Do not admit a still-forming 15m candle.
+            d=d[d.timestamp+pd.Timedelta(minutes=15)<=pd.Timestamp.now(tz="UTC")]
+            if len(d)<500:
+                skipped[symbol]=f"only {len(d)} closed 15m bars; minimum is 500"; continue
+            bases[symbol]=d
+        except Exception as exc:
+            skipped[symbol]=f"{type(exc).__name__}: {exc}"
+    if not bases and allow_synthetic:
+        bases["SYNTHETIC_ONLY"]=synthetic_15m()
+        return bases,skipped,"synthetic_15m"
+    if not bases:
+        raise RuntimeError("No eligible symbol has 500 or more verified closed 15m candles.")
+    return bases,skipped,"binance_usdm_public_data"
 
-def aggregate(base, rule):
-    if rule=="15min":
-        return base.copy()
+def aggregate(base,rule):
+    if rule=="15min": return base.copy()
     z=base.set_index("timestamp")
-    # Input timestamp is candle OPEN time; right-labelled/left-closed bars become available at close.
-    out=z.resample(rule,label="right",closed="left").agg(
-        open=("open","first"),high=("high","max"),low=("low","min"),
-        close=("close","last"),volume=("volume","sum")).dropna().reset_index()
-    return out
+    return z.resample(rule,label="right",closed="left").agg(
+      open=("open","first"),high=("high","max"),low=("low","min"),
+      close=("close","last"),volume=("volume","sum")).dropna().reset_index()
 
-def enrich(d, higher):
+def enrich(d,higher):
     x=d.copy()
     prev=x.close.shift(1)
     tr=pd.concat([x.high-x.low,(x.high-prev).abs(),(x.low-prev).abs()],axis=1).max(axis=1)
@@ -70,41 +66,36 @@ def enrich(d, higher):
     x["ema20"]=x.close.ewm(span=20,adjust=False).mean()
     x["ema50"]=x.close.ewm(span=50,adjust=False).mean()
     x["vol_ratio"]=x.volume/x.volume.rolling(20).mean().shift(1)
-    mid=x.close.rolling(20).mean()
-    sd=x.close.rolling(20).std(ddof=0)
+    mid=x.close.rolling(20).mean(); sd=x.close.rolling(20).std(ddof=0)
     x["bb_width"]=(4*sd/mid).replace([np.inf,-np.inf],np.nan)
     x["bb_rank"]=x.bb_width.rolling(100,min_periods=80).apply(lambda a:float(np.mean(a<=a[-1])),raw=True)
     x["prior_high"]=x.high.rolling(20).max().shift(1)
     x["prior_low"]=x.low.rolling(20).min().shift(1)
-    x["near_high"]=(x.prior_high-x.close).abs()<=0.8*x.atr
-    x["near_low"]=(x.close-x.prior_low).abs()<=0.8*x.atr
-    # Only completed higher-timeframe candles are merged onto each lower-timeframe candle.
-    for label, h in higher.items():
+    x["near_high"]=(x.prior_high-x.close).abs()<=.8*x.atr
+    x["near_low"]=(x.close-x.prior_low).abs()<=.8*x.atr
+    for label,h in higher.items():
         hh=h[["timestamp","close"]].copy()
         hh[label+"_ema20"]=hh.close.ewm(span=20,adjust=False).mean()
         hh[label+"_ema50"]=hh.close.ewm(span=50,adjust=False).mean()
         hh=hh[["timestamp",label+"_ema20",label+"_ema50"]]
         x=pd.merge_asof(x.sort_values("timestamp"),hh.sort_values("timestamp"),
-                        on="timestamp",direction="backward",allow_exact_matches=True)
+          on="timestamp",direction="backward",allow_exact_matches=True)
     return x
 
-def signals(x, higher_labels):
-    up=(x.ema20>x.ema50)
-    dn=(x.ema20<x.ema50)
+def signals(x,higher_labels):
+    up=x.ema20>x.ema50; dn=x.ema20<x.ema50
     for lab in higher_labels:
         up &= x[lab+"_ema20"]>x[lab+"_ema50"]
         dn &= x[lab+"_ema20"]<x[lab+"_ema50"]
-    brk_l=x.close>x.prior_high
-    brk_s=x.close<x.prior_low
+    long=x.close>x.prior_high; short=x.close<x.prior_low
     return {
-      "A_breakout_baseline":(brk_l,brk_s),
-      "B_breakout_volume_mtf":(brk_l&(x.vol_ratio>=1.5)&up,brk_s&(x.vol_ratio>=1.5)&dn),
-      "C_squeeze_early_watch":((x.bb_rank<=0.20)&x.near_high&up,(x.bb_rank<=0.20)&x.near_low&dn)
+      "A_breakout_baseline":(long,short),
+      "B_breakout_volume_mtf":(long&(x.vol_ratio>=1.5)&up,short&(x.vol_ratio>=1.5)&dn),
+      "C_squeeze_early_watch":((x.bb_rank<=.20)&x.near_high&up,(x.bb_rank<=.20)&x.near_low&dn)
     }
 
-def backtest(x, pair):
-    longs,shorts=pair
-    trades=[]
+def backtest(x,pair):
+    longs,shorts=pair; trades=[]
     idx=np.flatnonzero((longs|shorts).fillna(False).to_numpy())
     for i in idx:
         if i+1>=len(x) or pd.isna(x.atr.iloc[i]) or x.atr.iloc[i]<=0: continue
@@ -120,49 +111,86 @@ def backtest(x, pair):
             if hit_tp: exit_price,reason,exit_i=target,"target",j; break
         if exit_price is None: exit_price=float(x.close.iloc[exit_i])
         exit_price*=1-SLIPPAGE*side
-        net=side*(exit_price/entry-1)-2*FEE
-        trades.append((net,reason))
+        trades.append((side*(exit_price/entry-1)-2*FEE,reason))
     if not trades:
-        return {"trades":0,"win_rate_pct":None,"profit_factor":None,"net_return_pct":0.0,"max_drawdown_pct":0.0}
-    r=np.array([t[0] for t in trades]); eq=np.cumprod(1+r); peak=np.maximum.accumulate(np.r_[1.,eq])[1:]
+        return {"trades":0,"win_rate_pct":None,"profit_factor":None,"net_return_pct":0.0,
+          "max_drawdown_pct":0.0,"gross_profit_pct":0.0,"gross_loss_pct":0.0}
+    r=np.array([t[0] for t in trades]); eq=np.cumprod(1+r)
+    peak=np.maximum.accumulate(np.r_[1.,eq])[1:]
     wins=r[r>0]; losses=r[r<0]
-    pf=float(wins.sum()/abs(losses.sum())) if len(losses) else ("infinite" if len(wins) else None)
+    gp=float(wins.sum()*100); gl=float(abs(losses.sum())*100)
+    pf=gp/gl if gl else ("infinite" if gp else None)
     return {"trades":len(r),"win_rate_pct":round(float((r>0).mean()*100),2),
       "profit_factor":round(pf,3) if isinstance(pf,float) else pf,
       "net_return_pct":round(float((eq[-1]-1)*100),2),
       "max_drawdown_pct":round(float(abs((eq/peak-1).min())*100),2),
-      "stop_count":sum(t[1]=="stop" for t in trades),"target_count":sum(t[1]=="target" for t in trades),
+      "gross_profit_pct":round(gp,3),"gross_loss_pct":round(gl,3),
+      "stop_count":sum(t[1]=="stop" for t in trades),
+      "target_count":sum(t[1]=="target" for t in trades),
       "time_exit_count":sum(t[1]=="time" for t in trades)}
 
-def main():
-    parser=argparse.ArgumentParser()
-    parser.add_argument("--timeframes",default="15m,1h,4h,1d",help="Comma-separated timeframes to backtest")
-    parser.add_argument("--allow-synthetic",action="store_true",
-                        help="Explicitly allow synthetic data for a software smoke test only")
-    args=parser.parse_args()
-    selected=[v.strip() for v in args.timeframes.split(",") if v.strip()]
-    unknown=set(selected)-set(RULES)
-    if unknown:
-        raise ValueError("Unknown timeframes: "+",".join(sorted(unknown)))
-    if not selected:
-        raise ValueError("At least one timeframe must be selected.")
-    OUT.mkdir(parents=True,exist_ok=True)
-    base,mode=load_base(args.allow_synthetic)
-    frames={tf:aggregate(base,rule) for tf,rule in RULES.items()}
-    higher_map={"15m":["1h","4h","1d"],"1h":["4h","1d"],"4h":["1d"],"1d":[]}
-    report={"mode":mode,"source_timeframe":"15m","timeframes":{},
-      "warning":"Synthetic results are software smoke tests only, not evidence of a trading edge. Historical CSV must be verified and tested out-of-sample.",
-      "assumptions":{"fee_per_side":FEE,"slippage_per_side":SLIPPAGE,"stop_atr":1.5,"target_atr":2.5,"max_hold_bars":HOLD_BARS,
-      "timestamp_semantics":"CSV timestamp is UTC candle OPEN time; higher-timeframe bars are available only after close."}}
-    for tf in selected:
-        d=frames[tf]
-        higher={h:frames[h] for h in higher_map[tf]}
-        x=enrich(d,higher)
-        report["timeframes"][tf]={"candles":len(x),"start":str(x.timestamp.iloc[0]),"end":str(x.timestamp.iloc[-1]),
-          "variants":{k:backtest(x,v) for k,v in signals(x,higher_map[tf]).items()}}
-    report["selected_timeframes"]=selected
-    report["multi_timeframe_note"]="15m signals use completed 1h/4h/1d trend filters; 1h uses completed 4h/1d; 4h uses completed 1d; 1d is standalone."
-    (OUT/"strategy_lab_report.json").write_text(json.dumps(report,ensure_ascii=False,indent=2),encoding="utf-8")
-    print(json.dumps(report,ensure_ascii=False,indent=2))
+def summarize(rows):
+    if not rows: return {"symbols_tested":0,"total_trades":0}
+    valid=[v for v in rows.values() if v.get("trades",0)>0]
+    total=sum(v.get("trades",0) for v in rows.values())
+    gp=sum(v.get("gross_profit_pct",0) for v in rows.values())
+    gl=sum(v.get("gross_loss_pct",0) for v in rows.values())
+    return {
+      "symbols_tested":len(rows),"total_trades":total,
+      "mean_net_return_pct":round(float(np.mean([v["net_return_pct"] for v in rows.values()])),2),
+      "median_net_return_pct":round(float(np.median([v["net_return_pct"] for v in rows.values()])),2),
+      "mean_win_rate_pct":round(float(np.mean([v["win_rate_pct"] for v in valid if v["win_rate_pct"] is not None])),2) if valid else None,
+      "combined_profit_factor":round(gp/gl,3) if gl else ("infinite" if gp else None),
+      "mean_max_drawdown_pct":round(float(np.mean([v["max_drawdown_pct"] for v in rows.values()])),2)
+    }
 
+def main():
+    ap=argparse.ArgumentParser()
+    ap.add_argument("--timeframes",default="15m,1h,4h,1d")
+    ap.add_argument("--allow-synthetic",action="store_true")
+    args=ap.parse_args()
+    selected=[v.strip() for v in args.timeframes.split(",") if v.strip()]
+    if not selected or set(selected)-set(RULES): raise ValueError("Invalid --timeframes")
+    OUT.mkdir(parents=True,exist_ok=True)
+    bases,skipped,mode=load_bases(args.allow_synthetic)
+    collection_path=OUT/"collection_report.json"
+    collection=json.loads(collection_path.read_text()) if collection_path.exists() else None
+    per_tf={}
+    for tf in selected:
+        per_symbol={}
+        for symbol,base in bases.items():
+            frames={k:aggregate(base,rule) for k,rule in RULES.items()}
+            d=frames[tf]
+            if len(d)<100:
+                skipped.setdefault(symbol,{}) 
+                continue
+            higher={h:frames[h] for h in HIGHER[tf]}
+            x=enrich(d,higher)
+            per_symbol[symbol]={"candles":len(x),"start":x.timestamp.iloc[0].isoformat(),
+              "end":x.timestamp.iloc[-1].isoformat(),
+              "variants":{name:backtest(x,pair) for name,pair in signals(x,HIGHER[tf]).items()}}
+        variants={}
+        for name in VARIANTS:
+            rows={s:v["variants"][name] for s,v in per_symbol.items()}
+            variants[name]={"summary":summarize(rows),"by_symbol":rows}
+        per_tf[tf]={"symbols_tested":len(per_symbol),"by_symbol":per_symbol,"variants":variants}
+    report={
+      "mode":mode,"source":"Binance USD-M Futures public 15m klines (Data Vision monthly/daily archives + closed WebSocket candles)",
+      "universe_filter":"all Binance USD-M USDT perpetuals with rolling 24h quote turnover q >= 10,000,000 USDT",
+      "historical_universe_note":"Current eligible universe is applied to historical data; survivorship bias is present.",
+      "timeframes":per_tf,"selected_timeframes":selected,
+      "skipped_symbols":skipped,
+      "data_quality":collection,
+      "assumptions":{"fee_per_side":FEE,"slippage_per_side":SLIPPAGE,"stop_atr":1.5,"target_atr":2.5,
+        "max_hold_bars":HOLD_BARS,"same_candle_stop_target":"stop first",
+        "higher_timeframe_alignment":"Only completed higher-timeframe candles are merged."},
+      "warnings":[
+        "Current-universe filtering creates survivorship bias in historical results.",
+        "The initial history window is six completed monthly archives; daily timeframe has a much smaller sample than 15m.",
+        "Results are exploratory and are not live-trading validation. Inspect individual signals against their actual candles before changing production."
+      ]
+    }
+    (OUT/"strategy_lab_report.json").write_text(json.dumps(report,ensure_ascii=False,indent=2),encoding="utf-8")
+    print(json.dumps({"mode":mode,"symbols_tested":len(bases),"timeframes":{k:v["symbols_tested"] for k,v in per_tf.items()},
+      "skipped_symbols":len(skipped),"report":"strategy_lab/results/strategy_lab_report.json"},ensure_ascii=False))
 if __name__=="__main__": main()
