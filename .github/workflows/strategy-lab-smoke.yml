@@ -2,14 +2,11 @@ name: Strategy Lab Independent Timeframe Tests
 
 on:
   schedule:
-    - cron: '0,15,30,45 * * * *' # 15m: every quarter-hour
-    - cron: '5 * * * *'         # 1h: five minutes after each hour
-    - cron: '10 */4 * * *'      # 4h: ten minutes after each 4h close
-    - cron: '15 0 * * *'        # 1d: fifteen minutes after UTC daily close
+    - cron: '5,20,35,50 * * * *' # all checks run five minutes after their candle close
   workflow_dispatch:
 
 concurrency:
-  group: strategy-lab-${{ github.event.schedule || 'manual' }}
+  group: strategy-lab-independent-timeframes
   cancel-in-progress: false
 
 permissions:
@@ -34,13 +31,20 @@ jobs:
           SCHEDULE: ${{ github.event.schedule }}
         shell: bash
         run: |
-          case "$SCHEDULE" in
-            '0,15,30,45 * * * *') echo "timeframes=15m" >> "$GITHUB_OUTPUT" ;;
-            '5 * * * *') echo "timeframes=1h" >> "$GITHUB_OUTPUT" ;;
-            '10 */4 * * *') echo "timeframes=4h" >> "$GITHUB_OUTPUT" ;;
-            '15 0 * * *') echo "timeframes=1d" >> "$GITHUB_OUTPUT" ;;
-            *) echo "timeframes=15m,1h,4h,1d" >> "$GITHUB_OUTPUT" ;;
-          esac
+          if [ -z "$SCHEDULE" ]; then
+            echo "timeframes=15m,1h,4h,1d" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          MINUTE=$(date -u +%M)
+          HOUR=$(date -u +%H)
+          if [ "$MINUTE" = "05" ]; then
+            TF="15m,1h"
+            if [ $((10#$HOUR % 4)) -eq 0 ]; then TF="$TF,4h"; fi
+            if [ "$HOUR" = "00" ]; then TF="$TF,1d"; fi
+          else
+            TF="15m"
+          fi
+          echo "timeframes=$TF" >> "$GITHUB_OUTPUT"
       - name: Run only the due timeframe
         run: python strategy_lab/run_tests.py --timeframes "${{ steps.select.outputs.timeframes }}"
       - uses: actions/upload-artifact@v4
