@@ -16,9 +16,6 @@ UAS = [
 
 TF = {"1H": ("1H", 500, 73, 6), "1D": ("1D", 300, 72, 4)}
 MAX_HOLD = {"1H": 100, "1D": 30}
-CHASE_ATR = {"1H": 2.5, "1D": 1.5}
-GAP_ATR = {"1H": 2.5, "1D": 2.5}
-GAP_CAP = {"1H": 0.04, "1D": 0.10}
 DEDUP_BARS, COOL_BARS = 8, 12
 KEEP_SENT_DAYS, KEEP_RESULT_DAYS = 110, 7
 MAX_SEND_PER_SCAN, MAX_LIVE, MIN_VOL, MAX_SHADOW = 20, 20, 10000000, 100
@@ -99,7 +96,7 @@ def atr(d):
     p = d.c.shift()
     return pd.concat([d.h - d.l, (d.h - p).abs(), (d.l - p).abs()], axis=1).max(axis=1).rolling(14).mean()
 
-def find_swing_levels(d, tf, p, side, use_close=True, av=None):
+def find_swing_levels(d, tf, p, side, use_close=True, av=None, order="near"):
     n_l, n_r = 5, (2 if tf == "1H" else 3)
     look = 500 if tf == "1H" else 90 
     
@@ -141,7 +138,10 @@ def find_swing_levels(d, tf, p, side, use_close=True, av=None):
         merged.append((sum(group)/len(group), score, max_idx))
         
     merged = [x for x in merged if x[1] >= 0.5]
-    merged.sort(key=lambda x: -x[2])
+    if order == "time":
+        merged.sort(key=lambda x: -x[2])
+    else:
+        merged.sort(key=lambda x: abs(x[0] - p))
     return [(float(price), float(score)) for price, score, _ in merged]
 
 def calc_sl(d, tf, p, side, a, sl_type="2k"):
@@ -156,6 +156,55 @@ def calc_sl(d, tf, p, side, a, sl_type="2k"):
             res = find_swing_levels(d, tf, p, "res", use_close=False)
             if not res: return max(d.h.iloc[-1], d.h.iloc[-2]) + 1.5 * a
             return res[0][0] + a 
+
+def pick_tp(d, tf, p, side, a, risk):
+    if risk <= 0 or a <= 0:
+        return None
+    cands = find_swing_levels(d, tf, p, "res" if side == "LONG" else "sup", use_close=False, av=a)
+    for lvl, _ in cands:
+        reward = (lvl - p) if side == "LONG" else (p - lvl)
+        if reward <= 0:
+            continue
+        rr = reward / risk
+        if rr < 1.0:
+            continue
+        if rr > 2.0 or reward > 5.0 * a:
+            return None
+        return float(lvl)
+    return None
+
+def old_tp(d, tf, p, side, a, risk, kind):
+    if risk <= 0 or a <= 0:
+        return None
+    if kind == "breakout":
+        tp = p + 2.0 * risk if side == "LONG" else p - 2.0 * risk
+        return float(tp), "BREAKOUT"
+    cands = find_swing_levels(d, tf, p, "res" if side == "LONG" else "sup", use_close=False, av=a, order="time")
+    disc = (0.985 if side == "LONG" else 1.015) if tf == "1H" else (0.97 if side == "LONG" else 1.03)
+    need_rr = (1.5 if tf == "1H" else 2.0) if kind == "prepare" else 1.5
+    r_typ = "PREPARE_R" if kind == "prepare" else "TREND_R"
+    c_typ = "PREPARE_C" if kind == "prepare" else "TREND_C"
+
+    def pack(raw, cap5):
+        tp = raw * disc
+        if cap5:
+            tp = min(tp, p + 5.0 * a) if side == "LONG" else max(tp, p - 5.0 * a)
+        reward = (tp - p) if side == "LONG" else (p - tp)
+        if reward <= 0 or reward / risk < need_rr:
+            return None
+        return float(tp)
+
+    if cands:
+        tp = pack(cands[0][0], kind == "trend")
+        if tp:
+            return tp, r_typ
+        for lvl, _ in cands[1:]:
+            tp = pack(lvl, False)
+            if tp:
+                return tp, c_typ
+        return None
+    tp = p + 2.0 * risk if side == "LONG" else p - 2.0 * risk
+    return float(tp), r_typ
 
 def btc(bar):
     if bar in btc_cache: return btc_cache[bar]
@@ -426,18 +475,17 @@ def resolve(sym, side, sl, tp, ts0, ts1, tf):
     return "UNKNOWN"
 
 def prepare(d, tf, sym, st, sl_type="2k"):
-    if d is None or len(d) < 210: return
+    if d is None or len(d) < 210: return None, None
     p = d.c.iloc[-1]
     a = atr(d); av = a.iloc[-1]; base = a.iloc[-21:-1].mean()
-    if pd.isna(av) or pd.isna(base): return
+    if pd.isna(av) or pd.isna(base): return None, None
     e20, e60, e120 = ema(d.c, 20), ema(d.c, 60), ema(d.c, 120)
     vr, vr3, ar = d.v.iloc[-1] / max(d.v.iloc[-21:-1].mean(), 1e-12), d.v.iloc[-3:].mean() / max(d.v.iloc[-13:-3].mean(), 1e-12), av / base
     body = abs(p - d.o.iloc[-1]) / max(d.h.iloc[-1] - d.l.iloc[-1], av * .01)
     bs, h4_bias = btc(TF[tf][0]), h4_filter(sym)
-    out = []
+    out, olds = [], []
 
     gap_max = min(1.5 * av / p, (0.02 if tf == "1H" else 0.06))
-    disc_l, disc_s = (0.985 if tf == "1H" else 0.97), (1.015 if tf == "1H" else 1.03)
 
     for side in ("LONG", "SHORT"):
         if (side == "LONG" and p <= d.o.iloc[-1]) or (side == "SHORT" and p >= d.o.iloc[-1]): continue
@@ -464,50 +512,38 @@ def prepare(d, tf, sym, st, sl_type="2k"):
         risk = (p - sl) if side == "LONG" else (sl - p)
         if risk <= 0: continue
         
-        cands = find_swing_levels(d, tf, p, "res" if side=="LONG" else "sup", use_close=False, av=av)
-        has_wall = bool(cands)
-        
-        if cands and s >= need:
-            price1, _ = cands[0]
-            cd1 = price1 * (disc_l if side=="LONG" else disc_s)
-            tp_r = None
-            if (cd1 > p and side=="LONG") or (cd1 < p and side=="SHORT"):
-                rr_r = (cd1 - p) / risk if side == "LONG" else (p - cd1) / risk
-                if rr_r >= need_rr:
-                    tp_r = cd1
-                    out.append({"sym": sym, "tf": tf, "dir": side, "type": "PREPARE_R", "score": int(s), "entry": p, "sl": sl, "tp": cd1, "rr": rr_r, "anchor": int(d.ts.iloc[-11]), "hi": 0.0, "lo": 0.0, "vr": vr})
-            
-            if tp_r is None and len(cands) > 1:
-                for price_x, _ in cands[1:]:
-                    cdx = price_x * (disc_l if side=="LONG" else disc_s)
-                    if (cdx > p and side=="LONG") or (cdx < p and side=="SHORT"):
-                        rr_c = (cdx - p) / risk if side == "LONG" else (p - cdx) / risk
-                        if rr_c >= need_rr:
-                            out.append({"sym": sym, "tf": tf, "dir": side, "type": "PREPARE_C", "score": int(s), "entry": p, "sl": sl, "tp": cdx, "rr": rr_c, "anchor": int(d.ts.iloc[-11]), "hi": 0.0, "lo": 0.0, "vr": vr})
-                            break 
-                        
-        elif not has_wall and s >= need:
-            tp = p + 2.0 * risk if side=="LONG" else p - 2.0 * risk
-            rr = (tp - p) / risk if side == "LONG" else (p - tp) / risk
-            if rr >= need_rr:
-                out.append({"sym": sym, "tf": tf, "dir": side, "type": "PREPARE_R", "score": int(s), "entry": p, "sl": sl, "tp": tp, "rr": rr, "anchor": int(d.ts.iloc[-11]), "hi": 0.0, "lo": 0.0, "vr": vr})
-            
-    return max(out, key=lambda x: x["score"]) if out else None
+        if s < need:
+            continue
+        base = {"sym": sym, "tf": tf, "dir": side, "score": int(s), "entry": float(p), "sl": float(sl), "anchor": int(d.ts.iloc[-11]), "hi": 0.0, "lo": 0.0, "vr": float(vr)}
+        tp = pick_tp(d, tf, p, side, av, risk)
+        if tp is not None:
+            row = dict(base)
+            row.update(type="PREPARE_R", tp=float(tp), rr=(tp - p) / risk if side == "LONG" else (p - tp) / risk)
+            out.append(row)
+        got = old_tp(d, tf, p, side, av, risk, "prepare")
+        if got:
+            otp, otyp = got
+            row = dict(base)
+            row.update(type=otyp, tp=float(otp), rr=(otp - p) / risk if side == "LONG" else (p - otp) / risk)
+            olds.append(row)
+    live = max(out, key=lambda x: x["score"]) if out else None
+    old = max(olds, key=lambda x: x["score"]) if olds else None
+    return live, old
 
 def normal(d, tf, sym, st, sl_type="2k"):
-    if d is None or len(d) < 210: return
+    if d is None or len(d) < 210: return None, None
     p = d.c.iloc[-1]
     e20s, e60s, e120s = ema(d.c, 20), ema(d.c, 60), ema(d.c, 120)
     e20, e60, e120 = e20s.iloc[-1], e60s.iloc[-1], e120s.iloc[-1]
     a, aa = atr(d).iloc[-1], atr(d).iloc[-6:-1].mean()
-    if pd.isna(a) or pd.isna(aa): return
+    if pd.isna(a) or pd.isna(aa): return None, None
     vr = d.v.iloc[-1] / max(d.v.iloc[-21:-1].mean(), 1e-12)
     body = abs(p - d.o.iloc[-1]) / max(d.h.iloc[-1] - d.l.iloc[-1], a * .01)
     bs, h4_bias = btc(TF[tf][0]), h4_filter(sym)
-    out, gap_max, chase_atr = [], min(2.5 * a / p, (0.04 if tf == "1H" else 0.10)), (2.5 if tf == "1H" else 1.5)
-    disc_l, disc_s = (0.985 if tf == "1H" else 0.97), (1.015 if tf == "1H" else 1.03)
+    out, olds = [], []
+    gap_max, chase_atr = min(2.5 * a / p, (0.04 if tf == "1H" else 0.10)), (2.5 if tf == "1H" else 1.5)
 
-    def add(side, typ, sl, tp, need_rr):
+    def add(lst, side, typ, sl, tp, need_rr):
         if (side == "LONG" and p <= d.o.iloc[-1]) or (side == "SHORT" and p >= d.o.iloc[-1]): return
         if (side == "LONG" and h4_bias == -1) or (side == "SHORT" and h4_bias == 1): return
         if (side == "LONG" and bs < 0) or (side == "SHORT" and bs > 0): return
@@ -519,38 +555,22 @@ def normal(d, tf, sym, st, sl_type="2k"):
         if (side == "LONG" and p > e20) or (side == "SHORT" and p < e20): s += 10
         
         if rr >= need_rr and s >= TF[tf][2]:
-            out.append({"sym": sym, "tf": tf, "dir": side, "type": typ, "score": int(s), "entry": p, "sl": sl, "tp": tp, "rr": rr, "vr": vr})
+            lst.append({"sym": sym, "tf": tf, "dir": side, "type": typ, "score": int(s), "entry": p, "sl": sl, "tp": tp, "rr": rr, "vr": vr})
 
-    for side, cond, disc in [("LONG", p > e20 and p > e120 and e20 > e60 and abs(e20-e60) >= 0.1*a and e20s.iloc[-1] > e20s.iloc[-4] and (p - e20)/p < gap_max, disc_l),
-                             ("SHORT", p < e20 and p < e120 and e20 < e60 and abs(e20-e60) >= 0.1*a and e20s.iloc[-1] < e20s.iloc[-4] and (e20 - p)/p < gap_max, disc_s)]:
+    for side, cond in [("LONG", p > e20 and p > e120 and e20 > e60 and abs(e20-e60) >= 0.1*a and e20s.iloc[-1] > e20s.iloc[-4] and (p - e20)/p < gap_max),
+                       ("SHORT", p < e20 and p < e120 and e20 < e60 and abs(e20-e60) >= 0.1*a and e20s.iloc[-1] < e20s.iloc[-4] and (e20 - p)/p < gap_max)]:
         if cond:
             sl_c = calc_sl(d, tf, p, side, a, sl_type)
             if sl_c is not None:
                 risk = (p - sl_c) if side == "LONG" else (sl_c - p)
                 if risk > 0:
-                    cands = find_swing_levels(d, tf, p, "res" if side == "LONG" else "sup", use_close=False, av=a)
-                    has_wall = bool(cands)
-                    
-                    tp_r = None
-                    if cands:
-                        price1, _ = cands[0]
-                        tp_temp = min(price1 * disc, p + 5 * a) if side == "LONG" else max(price1 * disc, p - 5 * a)
-                        if (tp_temp > p and side == "LONG") or (tp_temp < p and side == "SHORT"):
-                            if (tp_temp - p if side == "LONG" else p - tp_temp) / risk >= 1.5:
-                                tp_r = tp_temp
-                                add(side, "TREND_R", sl_c, tp_r, 1.5)
-                    
-                    if tp_r is None and len(cands) > 1:
-                        for price_x, _ in cands[1:]:
-                            tp_temp = min(price_x * disc, p + 5 * a) if side == "LONG" else max(price_x * disc, p - 5 * a)
-                            if (tp_temp > p and side == "LONG") or (tp_temp < p and side == "SHORT"):
-                                if (tp_temp - p if side == "LONG" else p - tp_temp) / risk >= 1.5:
-                                    add(side, "TREND_C", sl_c, tp_temp, 1.5)
-                                    break
-                                    
-                    if not has_wall:
-                        tp_c = p + 2.0 * risk if side == "LONG" else p - 2.0 * risk
-                        add(side, "TREND_R", sl_c, tp_c, 1.5)
+                    tp = pick_tp(d, tf, p, side, a, risk)
+                    if tp:
+                        add(out, side, "TREND_R", sl_c, tp, 1.0)
+                    got = old_tp(d, tf, p, side, a, risk, "trend")
+                    if got:
+                        otp, otyp = got
+                        add(olds, side, otyp, sl_c, otp, 1.0)
 
     hi, lo = d.h.iloc[-12:-2].max(), d.l.iloc[-12:-2].min()
     real_body = abs(p - d.o.iloc[-1]); real_body_safe = max(real_body, a * 0.01)
@@ -561,20 +581,41 @@ def normal(d, tf, sym, st, sl_type="2k"):
             sl_c = min(d.l.iloc[-1], d.l.iloc[-2]) - 1.5 * a
         else:
             sl_c = hi - 0.2 * a
-        if p > sl_c: add("LONG", "BREAKOUT", sl_c, p + 2.0 * (p - sl_c), 2.0)
+        if p > sl_c:
+            risk = p - sl_c
+            tp = pick_tp(d, tf, p, "LONG", a, risk)
+            if tp:
+                add(out, "LONG", "BREAKOUT", sl_c, tp, 1.0)
+            got = old_tp(d, tf, p, "LONG", a, risk, "breakout")
+            if got:
+                otp, otyp = got
+                add(olds, "LONG", otyp, sl_c, otp, 1.0)
     if d.c.iloc[-2] < lo and d.h.iloc[-1] < lo and d.c.iloc[-1] < lo and real_body >= 0.2 * a and d.c.iloc[-1] >= lo - chase_atr * a and 1.5 <= vr < 8.0 and lw < real_body_safe * 0.5:
         if sl_type == "2k":
             sl_c = max(d.h.iloc[-1], d.h.iloc[-2]) + 1.5 * a
         else:
             sl_c = lo + 0.2 * a
-        if sl_c > p: add("SHORT", "BREAKOUT", sl_c, p - 2.0 * (sl_c - p), 2.0)
+        if sl_c > p:
+            risk = sl_c - p
+            tp = pick_tp(d, tf, p, "SHORT", a, risk)
+            if tp:
+                add(out, "SHORT", "BREAKOUT", sl_c, tp, 1.0)
+            got = old_tp(d, tf, p, "SHORT", a, risk, "breakout")
+            if got:
+                otp, otyp = got
+                add(olds, "SHORT", otyp, sl_c, otp, 1.0)
 
-    return max(out, key=lambda x: x["score"]) if out else None
+    live = max(out, key=lambda x: x["score"]) if out else None
+    old = max(olds, key=lambda x: x["score"]) if olds else None
+    return live, old
 
 def signal(d, tf, sym, st, sl_type="2k"):
-    p, n = prepare(d, tf, sym, st, sl_type), normal(d, tf, sym, st, sl_type)
-    if p and n: return p if p["score"] >= n["score"] else n
-    return p or n
+    def best(a, b):
+        if a and b: return a if a["score"] >= b["score"] else b
+        return a or b
+    p_live, p_old = prepare(d, tf, sym, st, sl_type)
+    n_live, n_old = normal(d, tf, sym, st, sl_type)
+    return best(p_live, n_live), best(p_old, n_old)
 
 def send_signal(st, s):
     t = TYP.get(s["type"], s["type"])
@@ -633,7 +674,7 @@ def check_live(st, is_shadow=False):
                 })
             continue
         keep.append(s)
-    st[pool_key] = keep[-MAX_LIVE:]
+    st[pool_key] = keep if is_shadow else keep[-MAX_LIVE:]
 
 def scan():
     btc_cache.clear()
@@ -655,16 +696,21 @@ def scan():
                 dd = candles(sym, bar, n)
                 
                 # 信号只算一次
-                s = signal(dd, tf, sym, st, sl_type="2k")
-                if not s:
-                    continue
+                live, old = signal(dd, tf, sym, st, sl_type="2k")
                 
-                # 1. 实盘系统
-                if not (too_soon(st, s["sym"], tf, s["dir"], s["type"], dd, DEDUP_BARS) or any(lv.get("sym")==s["sym"] and lv.get("tf")==tf for lv in st.get("live", []))):
-                    key = sdk(s["sym"], tf, s["dir"], s["type"])
+                if live and not (too_soon(st, live["sym"], tf, live["dir"], live["type"], dd, DEDUP_BARS) or any(lv.get("sym")==live["sym"] and lv.get("tf")==tf for lv in st.get("live", []))):
+                    key = sdk(live["sym"], tf, live["dir"], live["type"])
                     if not (key in st.get("cool", {}) and bars_since(dd, int(st["cool"][key])) < COOL_BARS):
-                        s["sent_ts"] = int(dd.ts.iloc[-1])
-                        hits.append(s)
+                        live["sent_ts"] = int(dd.ts.iloc[-1])
+                        hits.append(live)
+
+                if old and (live is None or abs(old["tp"] - live["tp"]) > 1e-8):
+                    if not shadow_exists(st, sym, tf, side=old["dir"], reason="旧止盈"):
+                        rec_shadow(st, sym, tf, old["dir"], old["type"], old["entry"], old["sl"], old["tp"], ["旧止盈"], dd, old["score"])
+
+                if not live:
+                    continue
+                s = live
 
                 # 2. 影子系统A：大盘方向过滤版
                 dir_match = False
