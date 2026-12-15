@@ -111,7 +111,7 @@ def signals(x,higher_labels):
     }
 
 def backtest(x,pair):
-    longs,shorts=pair; trades=[]; trade_samples=[]; next_free=0
+    longs,shorts=pair; trades=[]; trade_samples=[]; sample_count=0; next_free=0
     idx=np.flatnonzero((longs|shorts).fillna(False).to_numpy())
     for i in idx:
         if i+1>=len(x) or i+1<next_free or pd.isna(x.atr.iloc[i]) or x.atr.iloc[i]<=0: continue
@@ -132,6 +132,7 @@ def backtest(x,pair):
         net=side*(exit_price/entry-1)-2*FEE
         trades.append((net,reason))
         next_free=exit_i+1
+        sample_count+=1
         trade_samples.append({
           "signal_time":x.timestamp.iloc[i].isoformat(),"side":"LONG" if side==1 else "SHORT",
           "signal_candle":{"open":float(x.open.iloc[i]),"high":float(x.high.iloc[i]),"low":float(x.low.iloc[i]),"close":float(x.close.iloc[i]),"volume":float(x.volume.iloc[i])},
@@ -144,6 +145,8 @@ def backtest(x,pair):
           "exit_candle":{"open":float(x.open.iloc[exit_i]),"high":float(x.high.iloc[exit_i]),"low":float(x.low.iloc[exit_i]),"close":float(x.close.iloc[exit_i])},
           "exit_price_with_slippage":round(exit_price,12),"exit_reason":reason,"net_return_pct":round(net*100,4)
         })
+        if len(trade_samples)>50:
+            trade_samples.pop(0)
     if not trades:
         return {"trades":0,"win_rate_pct":None,"profit_factor":None,"net_return_pct":0.0,
           "max_drawdown_pct":0.0,"gross_profit_pct":0.0,"gross_loss_pct":0.0,"trade_samples":[]}
@@ -160,7 +163,7 @@ def backtest(x,pair):
       "stop_count":sum(t[1]=="stop" for t in trades),
       "target_count":sum(t[1]=="target" for t in trades),
       "time_exit_count":sum(t[1]=="time" for t in trades),
-      "trade_samples":trade_samples[-50:],"trade_samples_truncated":len(trade_samples)>50}
+      "trade_samples":trade_samples[-50:],"trade_samples_truncated":sample_count>50}
 def summarize(rows):
     if not rows: return {"symbols_tested":0,"total_trades":0}
     valid=[v for v in rows.values() if v.get("trades",0)>0]
