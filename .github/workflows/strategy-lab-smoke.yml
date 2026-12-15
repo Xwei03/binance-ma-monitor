@@ -153,6 +153,18 @@ jobs:
           path: strategy_lab/live
           key: strategy-lab-live-v1-${{ github.run_id }}
 
+      - name: Upload daily real 15m OHLCV snapshot for signal-level review
+        if: always() && steps.collect.outcome == 'success' && contains(steps.target.outputs.timeframes, '1d')
+        uses: actions/upload-artifact@v4
+        with:
+          name: strategy-lab-candles-${{ github.run_id }}
+          path: |
+            strategy_lab/data/*_15m.csv
+            strategy_lab/results/collection_report.json
+            strategy_lab/universe.json
+          if-no-files-found: warn
+          retention-days: 7
+
       - name: Mark incomplete data as an incomplete run
         if: always() && steps.backtest.outcome == 'success'
         run: |
