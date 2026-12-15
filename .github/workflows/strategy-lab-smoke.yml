@@ -1,6 +1,10 @@
 name: Strategy Lab - Binance Real Market Tests
 
 on:
+  push:
+    branches: [main]
+    paths:
+      - '.github/workflows/strategy-lab-smoke.yml'
   schedule:
     # Start listening ten minutes before each 15m close.
     # The collector waits for the closed candle, then waits until close + 5m to test.
