@@ -1,15 +1,21 @@
-name: Strategy Lab Smoke Test
+name: Strategy Lab Four-Timeframe Test
 
 on:
+  schedule:
+    - cron: '5,20,35,50 * * * *'
   workflow_dispatch:
+
+concurrency:
+  group: strategy-lab-four-timeframe
+  cancel-in-progress: false
 
 permissions:
   contents: read
 
 jobs:
-  smoke-test:
+  strategy-test:
     runs-on: ubuntu-latest
-    timeout-minutes: 10
+    timeout-minutes: 15
     steps:
       - uses: actions/checkout@v4
         with:
@@ -17,10 +23,14 @@ jobs:
       - uses: actions/setup-python@v5
         with:
           python-version: "3.11"
-      - run: pip install -r strategy_lab/requirements.txt
-      - run: python strategy_lab/run_tests.py
+      - name: Install dependencies
+        run: python -m pip install --disable-pip-version-check -r strategy_lab/requirements.txt
+      - name: Run isolated four-timeframe research
+        run: python strategy_lab/run_tests.py
       - uses: actions/upload-artifact@v4
+        if: always()
         with:
-          name: strategy-lab-smoke-report-${{ github.run_id }}
+          name: strategy-lab-four-timeframe-${{ github.run_id }}
           path: strategy_lab/results/strategy_lab_report.json
+          if-no-files-found: warn
           retention-days: 30
