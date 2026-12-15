@@ -129,14 +129,17 @@ def discover():
 def ensure_history(symbol):
     HISTORY.mkdir(parents=True, exist_ok=True)
     dest = HISTORY / f"{symbol}_15m.csv"
+    now = utc_now()
+    marker = HISTORY / f".refresh-{symbol}.txt"
     if dest.exists():
         try:
             old = pd.read_csv(dest, usecols=["timestamp"])
             latest = pd.to_datetime(old["timestamp"], utc=True, errors="coerce").max()
-            now = utc_now()
             previous_month_start = (now.replace(day=1) - timedelta(days=1)).replace(day=1)
             if len(old) >= 500 and pd.notna(latest) and latest >= pd.Timestamp(previous_month_start):
                 return {"symbol":symbol, "status":"cache_hit", "bars":len(old)}
+            if len(old) >= 500 and marker.exists() and marker.read_text().strip() == now.strftime("%Y-%m-%d"):
+                return {"symbol":symbol, "status":"cached_waiting_for_monthly_archive", "bars":len(old)}
         except Exception:
             pass
     pieces = []
@@ -149,9 +152,11 @@ def ensure_history(symbol):
         except Exception as exc:
             errors.append(f"{month:%Y-%m}: {type(exc).__name__}: {exc}")
     if not pieces:
+        marker.write_text(now.strftime("%Y-%m-%d"), encoding="utf-8")
         return {"symbol":symbol, "status":"no_monthly_archive", "bars":0, "errors":errors}
     data = pd.concat(pieces, ignore_index=True).drop_duplicates("timestamp").sort_values("timestamp")
     data.to_csv(dest, index=False)
+    marker.write_text(now.strftime("%Y-%m-%d"), encoding="utf-8")
     return {"symbol":symbol, "status":"downloaded", "bars":len(data), "errors":errors}
 
 def fetch_recent_daily_archives(symbol):
