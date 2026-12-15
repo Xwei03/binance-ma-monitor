@@ -427,66 +427,84 @@ def fetch_rest_target_bar(symbol, target_close_ms):
 
 
 def fetch_rest_gap_bars(symbol, target_close_ms):
-    """Recover every missing closed 15m bar after the saved LIVE watermark."""
+    """Recover missing closed 15m bars inside the LIVE window and up to the target bar."""
     interval = 15 * 60 * 1000
     target_open_ms = target_close_ms - interval
+    last_gap_open_ms = target_open_ms - interval
     LIVE.mkdir(parents=True, exist_ok=True)
     dest = LIVE / f"{symbol}_15m.csv"
     errors = []
     try:
+        existing = set()
         if dest.exists():
             old = pd.read_csv(dest)
             stamps = pd.to_datetime(old.get("timestamp", pd.Series(dtype=str)), utc=True, errors="coerce").dropna()
-            if len(stamps):
-                start_ms = int(stamps.max().timestamp() * 1000) + interval
-            else:
-                start_ms = int(utc_now().replace(hour=0, minute=0, second=0, microsecond=0).timestamp() * 1000)
+            existing = {int(x.timestamp() * 1000) for x in stamps}
+        valid_existing = sorted(x for x in existing if x <= last_gap_open_ms)
+        if valid_existing:
+            start_ms = valid_existing[0]
         else:
             start_ms = int(utc_now().replace(hour=0, minute=0, second=0, microsecond=0).timestamp() * 1000)
-        if start_ms > target_open_ms:
-            return {"symbol":symbol,"expected":0,"recovered":0,"missing":0,"errors":[],"bars":[]}
-        expected = (target_open_ms - start_ms) // interval + 1
-        cursor = start_ms
+        if start_ms % interval:
+            errors.append(f"LIVE watermark is not aligned to 15m: {start_ms}")
+            start_ms = ((start_ms + interval - 1) // interval) * interval
+        if start_ms > last_gap_open_ms:
+            return {"symbol":symbol,"expected":0,"recovered":0,"missing":0,"errors":errors,"bars":[]}
+        expected_opens = list(range(start_ms, last_gap_open_ms + 1, interval))
+        missing_opens = [x for x in expected_opens if x not in existing]
+        if not missing_opens:
+            return {"symbol":symbol,"expected":0,"recovered":0,"missing":0,"errors":errors,"bars":[]}
+        # Split missing timestamps into contiguous ranges, avoiding refetching bars
+        # that are already present in the cache.
+        ranges = []
+        range_start = previous = missing_opens[0]
+        for stamp in missing_opens[1:]:
+            if stamp != previous + interval:
+                ranges.append((range_start, previous))
+                range_start = stamp
+            previous = stamp
+        ranges.append((range_start, previous))
         recovered = []
-        while cursor <= target_open_ms:
-            end_ms = min(target_open_ms + interval - 1, cursor + 1000 * interval - 1)
-            url = ("https://fapi.binance.com/fapi/v1/klines"
-                   f"?symbol={symbol}&interval=15m&startTime={cursor}"
-                   f"&endTime={end_ms}&limit=1000")
-            try:
-                rows = json.loads(get_bytes(url, timeout=10))
-                if not isinstance(rows, list):
-                    raise ValueError("Kline response is not a list")
-                if not rows:
-                    errors.append(f"empty response at {cursor}")
+        for range_start, range_end in ranges:
+            cursor = range_start
+            while cursor <= range_end:
+                page_end = min(range_end + interval - 1, cursor + 1000 * interval - 1)
+                url = ("https://fapi.binance.com/fapi/v1/klines"
+                       f"?symbol={symbol}&interval=15m&startTime={cursor}"
+                       f"&endTime={page_end}&limit=1000")
+                try:
+                    rows = json.loads(get_bytes(url, timeout=10))
+                    if not isinstance(rows, list):
+                        raise ValueError("Kline response is not a list")
+                    if not rows:
+                        errors.append(f"empty response at {cursor}")
+                        break
+                    for row in rows:
+                        open_ms, close_ms = int(row[0]), int(row[6])
+                        if open_ms < range_start or open_ms > range_end:
+                            continue
+                        if open_ms % interval or close_ms != open_ms + interval - 1:
+                            errors.append(f"timestamp validation failed at {open_ms}")
+                            continue
+                        recovered.append({
+                            "timestamp":pd.to_datetime(open_ms,unit="ms",utc=True).isoformat(),
+                            "open":float(row[1]),"high":float(row[2]),"low":float(row[3]),
+                            "close":float(row[4]),"volume":float(row[5]),
+                            "source":"Binance USD-M REST gap recovery"
+                        })
+                    last = int(rows[-1][0])
+                    next_cursor = last + interval
+                    if next_cursor <= cursor:
+                        errors.append(f"pagination did not advance at {cursor}")
+                        break
+                    cursor = next_cursor
+                except Exception as exc:
+                    errors.append(f"{type(exc).__name__}: {exc}")
                     break
-                for row in rows:
-                    open_ms, close_ms = int(row[0]), int(row[6])
-                    if open_ms < start_ms or open_ms > target_open_ms:
-                        continue
-                    if open_ms % interval != 0 or close_ms != open_ms + interval - 1:
-                        errors.append(f"timestamp validation failed at {open_ms}")
-                        continue
-                    recovered.append({
-                        "timestamp":pd.to_datetime(open_ms,unit="ms",utc=True).isoformat(),
-                        "open":float(row[1]),"high":float(row[2]),"low":float(row[3]),
-                        "close":float(row[4]),"volume":float(row[5]),
-                        "source":"Binance USD-M REST gap recovery"
-                    })
-                last = int(rows[-1][0])
-                next_cursor = last + interval
-                if next_cursor <= cursor:
-                    errors.append(f"pagination did not advance at {cursor}")
-                    break
-                cursor = next_cursor
-            except Exception as exc:
-                errors.append(f"{type(exc).__name__}: {exc}")
-                break
         recovered_opens = {int(pd.Timestamp(x["timestamp"]).timestamp() * 1000) for x in recovered}
-        expected_opens = range(start_ms, target_open_ms + 1, interval)
-        missing_opens = [x for x in expected_opens if x not in recovered_opens]
-        return {"symbol":symbol,"expected":expected,"recovered":len(recovered),
-                "missing":len(missing_opens),"missing_open_ms":missing_opens[:100],
+        still_missing = [x for x in missing_opens if x not in recovered_opens]
+        return {"symbol":symbol,"expected":len(missing_opens),"recovered":len(recovered),
+                "missing":len(still_missing),"missing_open_ms":still_missing[:100],
                 "errors":errors,"bars":recovered}
     except Exception as exc:
         return {"symbol":symbol,"expected":0,"recovered":0,"missing":0,
