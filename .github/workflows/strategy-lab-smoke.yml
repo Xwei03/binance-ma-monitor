@@ -40,12 +40,15 @@ jobs:
               echo "Unexpected scheduled minute: $MINUTE"
               exit 1
             fi
-            TF="15m,1h"
-            if [ $((10#$HOUR % 4)) -eq 0 ]; then
-              TF="$TF,4h"
-            fi
-            if [ "$HOUR" = "00" ]; then
-              TF="$TF,1d"
+            TF="15m"
+            if [ "$MINUTE" = "05" ]; then
+              TF="$TF,1h"
+              if [ $((10#$HOUR % 4)) -eq 0 ]; then
+                TF="$TF,4h"
+              fi
+              if [ "$HOUR" = "00" ]; then
+                TF="$TF,1d"
+              fi
             fi
           fi
           echo "timeframes=$TF" >> "$GITHUB_OUTPUT"
