@@ -2,7 +2,7 @@ name: Binance USD-M Daily Kline WebSocket Check
 
 on:
   schedule:
-    - cron: '0 0 * * *'
+    - cron: '15 0 * * *'
   workflow_dispatch:
 
 concurrency:
