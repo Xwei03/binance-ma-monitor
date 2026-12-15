@@ -42,14 +42,16 @@ jobs:
 
       - name: Identify current UTC cache hour
         id: cache-clock
-        run: echo "hour=$(date -u +%Y%m%d%H)" >> "$GITHUB_OUTPUT"
+        run: |
+          echo "hour=$(date -u +%Y%m%d%H)" >> "$GITHUB_OUTPUT"
+          echo "month=$(date -u +%Y%m)" >> "$GITHUB_OUTPUT"
 
       - name: Restore historical market data cache
         id: history-cache
         uses: actions/cache/restore@v4
         with:
           path: strategy_lab/history
-          key: strategy-lab-history-v1-${{ hashFiles('strategy_lab/universe.txt') }}
+          key: strategy-lab-history-v1-${{ steps.cache-clock.outputs.month }}-${{ hashFiles('strategy_lab/universe.txt') }}
           restore-keys: |
             strategy-lab-history-v1-
 
@@ -118,7 +120,7 @@ jobs:
         uses: actions/cache/save@v4
         with:
           path: strategy_lab/history
-          key: strategy-lab-history-v1-${{ hashFiles('strategy_lab/universe.txt') }}
+          key: strategy-lab-history-v1-${{ steps.cache-clock.outputs.month }}-${{ hashFiles('strategy_lab/universe.txt') }}
 
       - name: Save recent daily archive cache once per UTC hour
         if: always() && steps.collect.outcome == 'success' && steps.daily-cache.outputs.cache-hit != 'true'
