@@ -225,9 +225,16 @@ def ensure_history(symbol):
     if dest.exists():
         try:
             old = pd.read_csv(dest, usecols=["timestamp"])
-            latest = pd.to_datetime(old["timestamp"], utc=True, errors="coerce").max()
+            stamps = pd.to_datetime(old["timestamp"], utc=True, errors="coerce").dropna().sort_values()
+            latest = stamps.max() if len(stamps) else pd.NaT
             previous_month_start = (now.replace(day=1) - timedelta(days=1)).replace(day=1)
-            if len(old) >= 500 and pd.notna(latest) and latest >= pd.Timestamp(previous_month_start):
+            current_month_start = pd.Timestamp(now.replace(day=1, hour=0, minute=0, second=0, microsecond=0))
+            historical = stamps[stamps < current_month_start]
+            historical_gaps = historical.diff().dt.total_seconds().dropna()
+            has_historical_gaps = bool((historical_gaps > 900).any())
+            if (len(old) >= 500 and pd.notna(latest)
+                    and latest >= pd.Timestamp(previous_month_start)
+                    and not has_historical_gaps):
                 return {"symbol":symbol, "status":"cache_hit", "bars":len(old)}
             if len(old) >= 500 and marker.exists() and marker.read_text().strip() == now.strftime("%Y-%m-%d"):
                 return {"symbol":symbol, "status":"cached_waiting_for_monthly_archive", "bars":len(old)}
