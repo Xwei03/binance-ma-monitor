@@ -2,14 +2,13 @@ name: Strategy Lab Independent Timeframe Tests
 
 on:
   schedule:
-    - cron: '5,20,35,50 * * * *' # 15m: five minutes after each quarter-hour close
-    - cron: '5 * * * *'         # 1h: five minutes after each hourly close
-    - cron: '5 */4 * * *'       # 4h: five minutes after each 4h close
-    - cron: '5 0 * * *'         # 1d: five minutes after UTC daily close
+    # Production runs at :00. Start the lab at :05, :20, :35 and :50.
+    # A single cron avoids duplicate workflow launches at overlapping boundaries.
+    - cron: '5,20,35,50 * * * *'
   workflow_dispatch:
 
 concurrency:
-  group: strategy-lab-${{ github.event.schedule || 'manual' }}
+  group: strategy-lab-scheduled
   cancel-in-progress: false
 
 permissions:
@@ -28,21 +27,30 @@ jobs:
           python-version: "3.11"
       - name: Install dependencies
         run: python -m pip install --disable-pip-version-check -r strategy_lab/requirements.txt
-      - name: Select due timeframe
+      - name: Select all timeframes due at this UTC boundary
         id: select
-        env:
-          SCHEDULE: ${{ github.event.schedule }}
         shell: bash
         run: |
-          case "$SCHEDULE" in
-            '5,20,35,50 * * * *') TF="15m" ;;
-            '5 * * * *') TF="1h" ;;
-            '5 */4 * * *') TF="4h" ;;
-            '5 0 * * *') TF="1d" ;;
-            *) TF="15m,1h,4h,1d" ;;
-          esac
+          if [ "${{ github.event_name }}" = "workflow_dispatch" ]; then
+            TF="15m,1h,4h,1d"
+          else
+            MINUTE="$(date -u +%M)"
+            HOUR="$(date -u +%H)"
+            if [ "$MINUTE" != "05" ]; then
+              echo "Unexpected scheduled minute: $MINUTE"
+              exit 1
+            fi
+            TF="15m,1h"
+            if [ $((10#$HOUR % 4)) -eq 0 ]; then
+              TF="$TF,4h"
+            fi
+            if [ "$HOUR" = "00" ]; then
+              TF="$TF,1d"
+            fi
+          fi
           echo "timeframes=$TF" >> "$GITHUB_OUTPUT"
-      - name: Run only the due timeframe
+          echo "Selected due timeframes: $TF"
+      - name: Run due timeframe tests
         run: python strategy_lab/run_tests.py --timeframes "${{ steps.select.outputs.timeframes }}"
       - uses: actions/upload-artifact@v4
         if: always()
