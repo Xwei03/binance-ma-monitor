@@ -425,6 +425,73 @@ def fetch_rest_target_bar(symbol, target_close_ms):
     return {"symbol": symbol, "status": "missing", "errors": errors}
 
 
+
+def fetch_rest_gap_bars(symbol, target_close_ms):
+    """Recover every missing closed 15m bar after the saved LIVE watermark."""
+    interval = 15 * 60 * 1000
+    target_open_ms = target_close_ms - interval
+    LIVE.mkdir(parents=True, exist_ok=True)
+    dest = LIVE / f"{symbol}_15m.csv"
+    errors = []
+    try:
+        if dest.exists():
+            old = pd.read_csv(dest)
+            stamps = pd.to_datetime(old.get("timestamp", pd.Series(dtype=str)), utc=True, errors="coerce").dropna()
+            if len(stamps):
+                start_ms = int(stamps.max().timestamp() * 1000) + interval
+            else:
+                start_ms = int(utc_now().replace(hour=0, minute=0, second=0, microsecond=0).timestamp() * 1000)
+        else:
+            start_ms = int(utc_now().replace(hour=0, minute=0, second=0, microsecond=0).timestamp() * 1000)
+        if start_ms > target_open_ms:
+            return {"symbol":symbol,"expected":0,"recovered":0,"missing":0,"errors":[],"bars":[]}
+        expected = (target_open_ms - start_ms) // interval + 1
+        cursor = start_ms
+        recovered = []
+        while cursor <= target_open_ms:
+            end_ms = min(target_open_ms + interval - 1, cursor + 1000 * interval - 1)
+            url = ("https://fapi.binance.com/fapi/v1/klines"
+                   f"?symbol={symbol}&interval=15m&startTime={cursor}"
+                   f"&endTime={end_ms}&limit=1000")
+            try:
+                rows = json.loads(get_bytes(url, timeout=10))
+                if not isinstance(rows, list):
+                    raise ValueError("Kline response is not a list")
+                if not rows:
+                    errors.append(f"empty response at {cursor}")
+                    break
+                for row in rows:
+                    open_ms, close_ms = int(row[0]), int(row[6])
+                    if open_ms < start_ms or open_ms > target_open_ms:
+                        continue
+                    if open_ms % interval != 0 or close_ms != open_ms + interval - 1:
+                        errors.append(f"timestamp validation failed at {open_ms}")
+                        continue
+                    recovered.append({
+                        "timestamp":pd.to_datetime(open_ms,unit="ms",utc=True).isoformat(),
+                        "open":float(row[1]),"high":float(row[2]),"low":float(row[3]),
+                        "close":float(row[4]),"volume":float(row[5]),
+                        "source":"Binance USD-M REST gap recovery"
+                    })
+                last = int(rows[-1][0])
+                next_cursor = last + interval
+                if next_cursor <= cursor:
+                    errors.append(f"pagination did not advance at {cursor}")
+                    break
+                cursor = next_cursor
+            except Exception as exc:
+                errors.append(f"{type(exc).__name__}: {exc}")
+                break
+        recovered_opens = {int(pd.Timestamp(x["timestamp"]).timestamp() * 1000) for x in recovered}
+        expected_opens = range(start_ms, target_open_ms + 1, interval)
+        missing_opens = [x for x in expected_opens if x not in recovered_opens]
+        return {"symbol":symbol,"expected":expected,"recovered":len(recovered),
+                "missing":len(missing_opens),"missing_open_ms":missing_opens[:100],
+                "errors":errors,"bars":recovered}
+    except Exception as exc:
+        return {"symbol":symbol,"expected":0,"recovered":0,"missing":0,
+                "errors":[f"{type(exc).__name__}: {exc}"],"bars":[]}
+
 def collect(target_close_ms):
     started_at = utc_now().isoformat()
     universe = json.loads((DATA.parent / "universe.json").read_text(encoding="utf-8"))
@@ -459,6 +526,17 @@ def collect(target_close_ms):
         with concurrent.futures.ThreadPoolExecutor(max_workers=12) as rest_pool:
             futures = [rest_pool.submit(fetch_rest_target_bar, s, target_close_ms) for s in rest_missing_symbols]
             rest_fallback_results = [f.result() for f in concurrent.futures.as_completed(futures)]
+    # Recover any quarter-hour bars missed since each symbol's LIVE watermark.
+    # This runs after the target candle is closed; the target bar itself is still
+    # obtained from the WebSocket/one-bar REST fallback below.
+    with concurrent.futures.ThreadPoolExecutor(max_workers=12) as gap_pool:
+        gap_futures = [gap_pool.submit(fetch_rest_gap_bars, symbol, target_close_ms) for symbol in symbols]
+        gap_results = [future.result() for future in concurrent.futures.as_completed(gap_futures)]
+    gap_rows = {}
+    for result in gap_results:
+        if result.get("bars"):
+            gap_rows[result["symbol"]] = result["bars"]
+
     LIVE.mkdir(parents=True, exist_ok=True)
     DAILY_ARCHIVES.mkdir(parents=True, exist_ok=True)
     daily_cutoff = (utc_now() - timedelta(days=40)).date()
@@ -477,6 +555,8 @@ def collect(target_close_ms):
             symbol = stream.split("@",1)[0].upper()
             row["source"] = "Binance USD-M WebSocket @kline_15m"
             live_rows.setdefault(symbol, []).append(row)
+    for symbol, rows in gap_rows.items():
+        live_rows.setdefault(symbol, []).extend(rows)
     for result in rest_fallback_results:
         if result.get("status") == "rest_fallback":
             symbol = result["symbol"]
@@ -558,12 +638,17 @@ def collect(target_close_ms):
         "rest_fallback_results":rest_fallback_results,
         "rest_fallback_received_count":sum(x.get("status") == "rest_fallback" for x in rest_fallback_results),
         "rest_fallback_missing_count":sum(x.get("status") != "rest_fallback" for x in rest_fallback_results),
+        "gap_recovery_expected_bars":sum(x.get("expected",0) for x in gap_results),
+        "gap_recovery_received_bars":sum(x.get("recovered",0) for x in gap_results),
+        "gap_recovery_missing_bars":sum(x.get("missing",0) for x in gap_results),
+        "gap_recovery_symbols_with_errors":[x["symbol"] for x in gap_results if x.get("errors")],
+        "gap_recovery_details":[{k:v for k,v in x.items() if k != "bars"} for x in gap_results if x.get("expected",0) or x.get("errors")],
         "symbol_coverage":symbol_coverage,"missing_target_symbols":missing_target,
         "insufficient_history_symbols":insufficient_history,
         "symbols_with_gaps":symbols_with_gaps,
         "ticker_universe_incomplete":bool(universe.get("universe_incomplete")),
         "universe_ticker_missing":universe.get("ticker_missing",[]),
-        "complete":not missing_target and not insufficient_history and not symbols_with_gaps and not universe.get("universe_incomplete"),
+        "complete":not missing_target and not insufficient_history and not symbols_with_gaps and not universe.get("universe_incomplete") and not any(x.get("missing",0) or x.get("errors") for x in gap_results),
         "limitations":[
             "Historical universe is selected using the current rolling-24h volume filter; historical survivorship bias is present.",
             "Only closed 15m bars are used. 1h/4h/1d bars are aggregated from closed 15m bars.",
