@@ -1,0 +1,337 @@
+#!/usr/bin/env python3
+"""Read-only Binance USD-M data collector for the isolated strategy lab."""
+from __future__ import annotations
+import argparse
+import concurrent.futures
+import hashlib
+import io
+import json
+import os
+import sys
+import time
+import zipfile
+from datetime import datetime, timedelta, timezone
+from pathlib import Path
+from urllib.error import HTTPError, URLError
+from urllib.request import Request, urlopen
+
+import pandas as pd
+import websocket
+
+ROOT = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(ROOT))
+import binance_ws_hourly_test as market
+BASE = "wss://fstream.binance.com/market/stream"
+ARCHIVE = "https://data.binance.vision/data/futures/um"
+THRESHOLD = 10_000_000
+MONTHS = 6
+MAX_STREAMS = 800
+COLUMNS = ["open_ms","open","high","low","close","volume","close_ms","quote_volume","trades","taker_base","taker_quote","ignore"]
+DATA = Path("strategy_lab/data")
+HISTORY = Path("strategy_lab/history")
+LIVE = Path("strategy_lab/live")
+OUT = Path("strategy_lab/results")
+
+def utc_now():
+    return datetime.now(timezone.utc)
+
+def get_bytes(url, timeout=25):
+    req = Request(url, headers={"User-Agent":"strategy-lab-readonly/1.0"})
+    with urlopen(req, timeout=timeout) as response:
+        return response.read()
+
+def read_archive(url, missing_ok=False):
+    try:
+        payload = get_bytes(url)
+    except HTTPError as exc:
+        if missing_ok and exc.code == 404:
+            return None
+        raise
+    checksum = None
+    try:
+        check_text = get_bytes(url + ".CHECKSUM").decode("utf-8", "replace")
+        checksum = check_text.strip().split()[0]
+    except Exception:
+        # Some older public archive objects may not publish a checksum sidecar.
+        # The ZIP CRC is still checked by zipfile when each member is read.
+        pass
+    if checksum:
+        actual = hashlib.sha256(payload).hexdigest()
+        if actual.lower() != checksum.lower():
+            raise ValueError(f"SHA256 mismatch for {url}")
+    with zipfile.ZipFile(io.BytesIO(payload)) as zf:
+        names = [n for n in zf.namelist() if n.lower().endswith(".csv")]
+        if not names:
+            raise ValueError(f"No CSV inside {url}")
+        with zf.open(names[0]) as stream:
+            df = pd.read_csv(stream, header=None, names=COLUMNS)
+    if df.empty:
+        return df
+    df["open_ms"] = pd.to_numeric(df["open_ms"], errors="coerce")
+    for col in ["open","high","low","close","volume"]:
+        df[col] = pd.to_numeric(df[col], errors="coerce")
+    df = df.dropna(subset=["open_ms","open","high","low","close","volume"])
+    df["timestamp"] = pd.to_datetime(df["open_ms"].astype("int64"), unit="ms", utc=True)
+    return df[["timestamp","open","high","low","close","volume"]]
+
+def month_starts(count):
+    now = utc_now()
+    first = datetime(now.year, now.month, 1, tzinfo=timezone.utc)
+    vals = []
+    cur = first
+    for _ in range(count):
+        cur = (cur - timedelta(days=1)).replace(day=1)
+        vals.append(cur)
+    return sorted(vals)
+
+def month_url(symbol, month):
+    ym = month.strftime("%Y-%m")
+    name = f"{symbol}-15m-{ym}.zip"
+    return f"{ARCHIVE}/monthly/klines/{symbol}/15m/{name}"
+
+def day_url(symbol, day):
+    ds = day.strftime("%Y-%m-%d")
+    name = f"{symbol}-15m-{ds}.zip"
+    return f"{ARCHIVE}/daily/klines/{symbol}/15m/{name}"
+
+def discover():
+    symbols, raw_count = market.discover_symbols()
+    batches = list(market.chunks(symbols, market.MAX_STREAMS_PER_CONNECTION))
+    ticker_results = []
+    with concurrent.futures.ThreadPoolExecutor(max_workers=min(8, max(1, len(batches)))) as pool:
+        futures = [pool.submit(market.fetch_ticker_batch, i + 1, b) for i, b in enumerate(batches)]
+        for f in concurrent.futures.as_completed(futures):
+            ticker_results.append(f.result())
+    ticker_map = {}
+    missing = []
+    for result in ticker_results:
+        ticker_map.update(result["tickers"])
+        missing.extend(result["missing_symbols"])
+    eligible = sorted(
+        x["symbol"] for x in ticker_map.values()
+        if x["quote_volume_24h_usdt"] >= THRESHOLD
+    )
+    if not eligible:
+        raise RuntimeError("No eligible symbols; refusing to run an empty or guessed universe.")
+    DATA.mkdir(parents=True, exist_ok=True)
+    (DATA.parent / "universe.txt").write_text("\n".join(eligible) + "\n", encoding="utf-8")
+    (DATA.parent / "universe.json").write_text(json.dumps({
+        "as_of": utc_now().isoformat(),
+        "source": "Binance USD-M markPrice + per-symbol 24hrTicker quote volume q",
+        "window": "rolling 24 hours",
+        "threshold_usdt": THRESHOLD,
+        "discovered_symbols": len(symbols),
+        "ticker_received": len(ticker_map),
+        "ticker_missing": sorted(missing),
+        "eligible_symbols": eligible,
+        "eligible_count": len(eligible),
+        "universe_incomplete": bool(missing)
+    }, ensure_ascii=False, indent=2), encoding="utf-8")
+    print(f"USD-M symbols={len(symbols)}, ticker_received={len(ticker_map)}, eligible >=10M USDT={len(eligible)}")
+    return eligible
+
+def ensure_history(symbol):
+    HISTORY.mkdir(parents=True, exist_ok=True)
+    dest = HISTORY / f"{symbol}_15m.csv"
+    if dest.exists():
+        try:
+            old = pd.read_csv(dest, usecols=["timestamp"])
+            if len(old) >= 500:
+                return {"symbol":symbol, "status":"cache_hit", "bars":len(old)}
+        except Exception:
+            pass
+    pieces = []
+    errors = []
+    for month in month_starts(MONTHS):
+        try:
+            df = read_archive(month_url(symbol, month), missing_ok=True)
+            if df is not None and not df.empty:
+                pieces.append(df)
+        except Exception as exc:
+            errors.append(f"{month:%Y-%m}: {type(exc).__name__}: {exc}")
+    if not pieces:
+        return {"symbol":symbol, "status":"no_monthly_archive", "bars":0, "errors":errors}
+    data = pd.concat(pieces, ignore_index=True).drop_duplicates("timestamp").sort_values("timestamp")
+    data.to_csv(dest, index=False)
+    return {"symbol":symbol, "status":"downloaded", "bars":len(data), "errors":errors}
+
+def fetch_recent_daily_archives(symbol):
+    (LIVE / "archives").mkdir(parents=True, exist_ok=True)
+    now = utc_now()
+    reports = []
+    # Daily archive is published the following day; retry the last three complete UTC days.
+    for offset in (1, 2, 3):
+        day = (now - timedelta(days=offset)).replace(hour=0, minute=0, second=0, microsecond=0)
+        dest = LIVE / "archives" / f"{symbol}_{day:%Y-%m-%d}.csv"
+        if dest.exists():
+            continue
+        try:
+            df = read_archive(day_url(symbol, day), missing_ok=True)
+            if df is None:
+                reports.append({"date":day.strftime("%Y-%m-%d"),"status":"not_published"})
+                continue
+            if not df.empty:
+                df.to_csv(dest, index=False)
+            reports.append({"date":day.strftime("%Y-%m-%d"),"status":"downloaded","bars":len(df)})
+        except Exception as exc:
+            reports.append({"date":day.strftime("%Y-%m-%d"),"status":"error","error":str(exc)})
+    return reports
+
+def listen_batch(batch_id, symbols, target_close_ms):
+    expected_open = target_close_ms - 15 * 60 * 1000
+    expected = {f"{s.lower()}@kline_15m": s for s in symbols}
+    received = {}
+    errors = []
+    # A scheduled run must subscribe before the target candle closes.
+    if int(time.time() * 1000) >= target_close_ms:
+        return {"batch":batch_id,"received":received,"missing":list(expected.values()),
+                "error":"Collector started after target candle close; refusing to use an unclosed bar."}
+    for attempt in range(1, 3):
+        if len(received) == len(expected):
+            break
+        ws = None
+        try:
+            ws = websocket.create_connection(BASE, timeout=12)
+            ws.settimeout(2)
+            remaining = sorted(set(expected) - set(received))
+            ws.send(json.dumps({"method":"SUBSCRIBE","params":remaining,"id":batch_id*10+attempt}))
+            deadline = target_close_ms / 1000 + 100
+            while time.time() < deadline and len(received) < len(expected):
+                try:
+                    msg = json.loads(ws.recv())
+                except websocket.WebSocketTimeoutException:
+                    continue
+                if not isinstance(msg, dict) or msg.get("code") is not None:
+                    if isinstance(msg, dict) and msg.get("code") is not None:
+                        errors.append(str(msg))
+                    continue
+                stream = msg.get("stream")
+                data = msg.get("data", {})
+                k = data.get("k") if isinstance(data, dict) else None
+                if stream not in expected or not isinstance(k, dict):
+                    continue
+                if data.get("e") != "kline" or k.get("i") != "15m":
+                    continue
+                if int(k.get("t", -1)) != expected_open or not k.get("x"):
+                    continue
+                received[stream] = {
+                    "timestamp":pd.to_datetime(expected_open, unit="ms", utc=True).isoformat(),
+                    "open":float(k["o"]),"high":float(k["h"]),"low":float(k["l"]),
+                    "close":float(k["c"]),"volume":float(k["v"])
+                }
+        except Exception as exc:
+            errors.append(f"{type(exc).__name__}: {exc}")
+        finally:
+            if ws is not None:
+                try: ws.close()
+                except Exception: pass
+        if len(received) < len(expected) and attempt < 2 and time.time() < target_close_ms/1000:
+            time.sleep(1)
+    missing = sorted(set(expected) - set(received))
+    return {"batch":batch_id,"received":received,"missing":[expected[s] for s in missing],"errors":errors}
+
+def collect(target_close_ms):
+    universe = json.loads((DATA.parent / "universe.json").read_text(encoding="utf-8"))
+    symbols = universe["eligible_symbols"]
+    batches = list(market.chunks(symbols, MAX_STREAMS))
+    # Start live listeners first so archive backfill cannot make us miss the candle close.
+    with concurrent.futures.ThreadPoolExecutor(max_workers=min(8, max(1,len(batches)))) as ws_pool:
+        ws_futures = [ws_pool.submit(listen_batch, i+1, b, target_close_ms) for i,b in enumerate(batches)]
+        with concurrent.futures.ThreadPoolExecutor(max_workers=12) as hist_pool:
+            hist_futures = [hist_pool.submit(ensure_history, s) for s in symbols]
+            history_results = [f.result() for f in concurrent.futures.as_completed(hist_futures)]
+        with concurrent.futures.ThreadPoolExecutor(max_workers=12) as daily_pool:
+            daily_futures = [daily_pool.submit(fetch_recent_daily_archives, s) for s in symbols]
+            daily_results = {s:f.result() for s,f in zip(symbols,daily_futures)}
+        ws_results = [f.result() for f in concurrent.futures.as_completed(ws_futures)]
+    LIVE.mkdir(parents=True, exist_ok=True)
+    live_rows = {}
+    ws_missing = []
+    for result in ws_results:
+        ws_missing.extend(result.get("missing", []))
+        for stream, row in result.get("received", {}).items():
+            symbol = stream.split("@",1)[0].upper()
+            live_rows.setdefault(symbol, []).append(row)
+    for symbol, rows in live_rows.items():
+        dest = LIVE / f"{symbol}_15m.csv"
+        old = pd.read_csv(dest) if dest.exists() else pd.DataFrame()
+        new = pd.DataFrame(rows)
+        merged = pd.concat([old,new],ignore_index=True).drop_duplicates("timestamp").sort_values("timestamp")
+        merged.to_csv(dest,index=False)
+    # Keep only the most recent 3 days of live bars; historical monthly archives are separate.
+    cutoff = pd.Timestamp.now(tz="UTC") - pd.Timedelta(days=3)
+    for path in LIVE.glob("*_15m.csv"):
+        try:
+            d = pd.read_csv(path)
+            d["timestamp"] = pd.to_datetime(d["timestamp"],utc=True)
+            d = d[d.timestamp >= cutoff]
+            d.to_csv(path,index=False)
+        except Exception:
+            pass
+    DATA.mkdir(parents=True, exist_ok=True)
+    symbol_coverage = {}
+    for symbol in symbols:
+        frames = []
+        hp = HISTORY / f"{symbol}_15m.csv"
+        if hp.exists():
+            frames.append(pd.read_csv(hp))
+        for ap in (LIVE / "archives").glob(f"{symbol}_*.csv"):
+            frames.append(pd.read_csv(ap))
+        lp = LIVE / f"{symbol}_15m.csv"
+        if lp.exists():
+            frames.append(pd.read_csv(lp))
+        if frames:
+            d = pd.concat(frames,ignore_index=True)
+            d["timestamp"] = pd.to_datetime(d["timestamp"],utc=True)
+            d = d.dropna(subset=["timestamp","open","high","low","close","volume"])
+            d = d.drop_duplicates("timestamp").sort_values("timestamp")
+            d.to_csv(DATA / f"{symbol}_15m.csv",index=False)
+            symbol_coverage[symbol] = {
+                "bars":len(d),"first":d.timestamp.iloc[0].isoformat(),"last":d.timestamp.iloc[-1].isoformat(),
+                "target_bar_present":bool((d.timestamp == pd.to_datetime(target_close_ms-900000,unit="ms",utc=True)).any())
+            }
+        else:
+            symbol_coverage[symbol] = {"bars":0,"target_bar_present":False}
+    # Wait until five minutes after the target close before strategy evaluation.
+    target_run_time = target_close_ms/1000 + 300
+    if time.time() < target_run_time:
+        time.sleep(target_run_time-time.time())
+    missing_target = sorted(s for s,v in symbol_coverage.items() if not v.get("target_bar_present"))
+    report = {
+        "started_at":None,"finished_at":utc_now().isoformat(),
+        "universe_source":"Binance USD-M USDT perpetuals; rolling 24h ticker quote volume q",
+        "volume_threshold_usdt":THRESHOLD,"eligible_symbols":symbols,
+        "target_close_utc":datetime.fromtimestamp(target_close_ms/1000,tz=timezone.utc).isoformat(),
+        "target_bar_open_utc":datetime.fromtimestamp((target_close_ms-900000)/1000,tz=timezone.utc).isoformat(),
+        "history_months_requested":MONTHS,"history_results":history_results,
+        "daily_archive_results":daily_results,"websocket_batches":ws_results,
+        "symbol_coverage":symbol_coverage,"missing_target_symbols":missing_target,
+        "ticker_universe_incomplete":bool(universe.get("universe_incomplete")),
+        "universe_ticker_missing":universe.get("ticker_missing",[]),
+        "complete":not missing_target and not universe.get("universe_incomplete"),
+        "limitations":[
+            "Historical universe is selected using the current rolling-24h volume filter; historical survivorship bias is present.",
+            "Only closed 15m bars are used. 1h/4h/1d bars are aggregated from closed 15m bars.",
+            "Daily strategy sample is limited by the 6-month 15m history window; treat early results as exploratory."
+        ]
+    }
+    OUT.mkdir(parents=True,exist_ok=True)
+    (OUT/"collection_report.json").write_text(json.dumps(report,ensure_ascii=False,indent=2),encoding="utf-8")
+    print(json.dumps({"eligible":len(symbols),"symbols_with_history":sum(v["bars"]>=500 for v in symbol_coverage.values()),
+                      "target_bars_missing":len(missing_target),"complete":report["complete"]},ensure_ascii=False))
+    return report
+
+def main():
+    parser=argparse.ArgumentParser()
+    parser.add_argument("command",choices=["discover","collect"])
+    parser.add_argument("--target-close-ms",type=int)
+    args=parser.parse_args()
+    if args.command=="discover":
+        discover()
+        return
+    if not args.target_close_ms:
+        raise ValueError("--target-close-ms is required for collect")
+    collect(args.target_close_ms)
+
+if __name__=="__main__":
+    main()
