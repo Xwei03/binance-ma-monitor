@@ -25,6 +25,7 @@ This research system runs from the `strategy-lab` branch. The workflow definitio
 - Every run starts before the target candle close and evaluates after the close plus five minutes.
 - 1h, 4h and 1d bars are aggregated from closed 15m bars. Higher-timeframe filters are matched by candle close time, so an unfinished higher-timeframe candle cannot leak into a signal.
 - Per-symbol history, live updates, missing bars and coverage are kept separate; symbols are never concatenated into one price series.
+- At the daily UTC 00:05 run, the workflow also uploads a seven-day real 15m OHLCV snapshot so individual signal windows can be inspected against the actual candles.
 - The current eligible universe is applied to historical data. This creates survivorship bias and must be stated when interpreting results.
 
 ## Schedule
