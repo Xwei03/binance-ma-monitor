@@ -137,7 +137,10 @@ def ensure_history(symbol):
     if dest.exists():
         try:
             old = pd.read_csv(dest, usecols=["timestamp"])
-            if len(old) >= 500:
+            latest = pd.to_datetime(old["timestamp"], utc=True, errors="coerce").max()
+            now = utc_now()
+            previous_month_start = (now.replace(day=1) - timedelta(days=1)).replace(day=1)
+            if len(old) >= 500 and pd.notna(latest) and latest >= pd.Timestamp(previous_month_start):
                 return {"symbol":symbol, "status":"cache_hit", "bars":len(old)}
         except Exception:
             pass
@@ -246,6 +249,15 @@ def collect(target_close_ms):
             daily_results = {s:f.result() for s,f in zip(symbols,daily_futures)}
         ws_results = [f.result() for f in concurrent.futures.as_completed(ws_futures)]
     LIVE.mkdir(parents=True, exist_ok=True)
+    DAILY_ARCHIVES.mkdir(parents=True, exist_ok=True)
+    daily_cutoff = (utc_now() - timedelta(days=40)).date()
+    for archive_path in DAILY_ARCHIVES.glob("*.csv"):
+        try:
+            archive_date = datetime.strptime(archive_path.stem.rsplit("_",1)[1], "%Y-%m-%d").date()
+            if archive_date < daily_cutoff:
+                archive_path.unlink()
+        except Exception:
+            pass
     live_rows = {}
     ws_missing = []
     for result in ws_results:
