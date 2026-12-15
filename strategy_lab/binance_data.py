@@ -472,8 +472,34 @@ def fetch_rest_gap_bars(symbol, target_close_ms):
                 url = ("https://fapi.binance.com/fapi/v1/klines"
                        f"?symbol={symbol}&interval=15m&startTime={cursor}"
                        f"&endTime={page_end}&limit=1000")
+                rows = None
+                for attempt in range(1, 4):
+                    try:
+                        rows = json.loads(get_bytes(url, timeout=10))
+                        break
+                    except HTTPError as exc:
+                        # Never bypass geographic/access restrictions. Retry only
+                        # transient rate-limit and server errors, honoring Retry-After.
+                        if exc.code in (403, 451):
+                            errors.append(f"HTTP {exc.code}: access restricted; no bypass attempted")
+                            break
+                        if exc.code not in (418, 429, 500, 502, 503, 504) or attempt == 3:
+                            errors.append(f"HTTP {exc.code}: {exc}")
+                            break
+                        retry_after = exc.headers.get("Retry-After") if exc.headers else None
+                        try:
+                            delay = min(60, max(1, int(retry_after))) if retry_after else attempt * 3
+                        except (TypeError, ValueError):
+                            delay = attempt * 3
+                        time.sleep(delay)
+                    except Exception as exc:
+                        if attempt == 3:
+                            errors.append(f"{type(exc).__name__}: {exc}")
+                        else:
+                            time.sleep(attempt * 2)
+                if rows is None:
+                    break
                 try:
-                    rows = json.loads(get_bytes(url, timeout=10))
                     if not isinstance(rows, list):
                         raise ValueError("Kline response is not a list")
                     if not rows:
