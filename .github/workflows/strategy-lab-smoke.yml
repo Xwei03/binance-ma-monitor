@@ -87,7 +87,7 @@ jobs:
           restore-keys: |
             strategy-lab-live-v1-
 
-      - name: Select next candle close and due strategy timeframes
+      - name: Select just-closed candle and due strategy timeframes
         id: target
         shell: bash
         run: |
