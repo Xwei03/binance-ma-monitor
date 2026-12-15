@@ -82,7 +82,7 @@ def enrich(d,higher,timeframe):
     x["vol_ratio"]=x.volume/x.volume.rolling(20).mean().shift(1)
     mid=x.close.rolling(20).mean(); sd=x.close.rolling(20).std(ddof=0)
     x["bb_width"]=(4*sd/mid).replace([np.inf,-np.inf],np.nan)
-    x["bb_rank"]=x.bb_width.rolling(100,min_periods=80).apply(lambda a:float(np.mean(a<=a[-1])),raw=True)
+    x["bb_rank"]=x.bb_width.rolling(100,min_periods=80).rank(pct=True)
     x["prior_high"]=x.high.rolling(20).max().shift(1)
     x["prior_low"]=x.low.rolling(20).min().shift(1)
     x["near_high"]=(x.prior_high-x.close).abs()<=.8*x.atr
@@ -188,10 +188,11 @@ def main():
     collection_path=OUT/"collection_report.json"
     collection=json.loads(collection_path.read_text()) if collection_path.exists() else None
     per_tf={}
+    frames_by_symbol={symbol:{k:aggregate(base,rule) for k,rule in RULES.items()}
+                      for symbol,base in bases.items()}
     for tf in selected:
         per_symbol={}
-        for symbol,base in bases.items():
-            frames={k:aggregate(base,rule) for k,rule in RULES.items()}
+        for symbol,frames in frames_by_symbol.items():
             d=frames[tf]
             if len(d)<100:
                 skipped.setdefault(symbol,{})[tf]=f"only {len(d)} bars; minimum is 100 for this timeframe"
