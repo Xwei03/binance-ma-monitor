@@ -48,18 +48,13 @@ def read_archive(url, missing_ok=False):
         if missing_ok and exc.code == 404:
             return None
         raise
-    checksum = None
-    try:
-        check_text = get_bytes(url + ".CHECKSUM").decode("utf-8", "replace")
-        checksum = check_text.strip().split()[0]
-    except Exception:
-        # Some older public archive objects may not publish a checksum sidecar.
-        # The ZIP CRC is still checked by zipfile when each member is read.
-        pass
-    if checksum:
-        actual = hashlib.sha256(payload).hexdigest()
-        if actual.lower() != checksum.lower():
-            raise ValueError(f"SHA256 mismatch for {url}")
+    check_text = get_bytes(url + ".CHECKSUM").decode("utf-8", "replace").strip()
+    checksum = check_text.split()[0] if check_text else ""
+    if len(checksum) != 64 or any(ch not in "0123456789abcdefABCDEF" for ch in checksum):
+        raise ValueError("Missing or invalid Binance SHA256 checksum for " + url)
+    actual = hashlib.sha256(payload).hexdigest()
+    if actual.lower() != checksum.lower():
+        raise ValueError("SHA256 mismatch for " + url)
     with zipfile.ZipFile(io.BytesIO(payload)) as zf:
         names = [n for n in zf.namelist() if n.lower().endswith(".csv")]
         if not names:
