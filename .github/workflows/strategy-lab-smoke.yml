@@ -2,9 +2,9 @@ name: Strategy Lab - Binance Real Market Tests
 
 on:
   schedule:
-    # Start listening five minutes before each 15m close.
+    # Start listening ten minutes before each 15m close.
     # The collector waits for the closed candle, then waits until close + 5m to test.
-    - cron: '10,25,40,55 * * * *'
+    - cron: '5,20,35,50 * * * *'
   workflow_dispatch:
 
 concurrency:
@@ -80,13 +80,13 @@ jobs:
               close = now.replace(minute=0) + timedelta(minutes=minute)
           else:
               m = now.minute
-              if 10 <= m <= 13:
+              if 5 <= m <= 9:
                   close = now.replace(minute=15)
-              elif 25 <= m <= 28:
+              elif 20 <= m <= 24:
                   close = now.replace(minute=30)
-              elif 40 <= m <= 43:
+              elif 35 <= m <= 39:
                   close = now.replace(minute=45)
-              elif 55 <= m <= 59:
+              elif 50 <= m <= 54:
                   close = now.replace(minute=0) + timedelta(hours=1)
               else:
                   raise SystemExit(f"Scheduled run arrived outside its safe pre-close window: {now.isoformat()}")
