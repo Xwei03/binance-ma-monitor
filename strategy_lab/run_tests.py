@@ -63,9 +63,12 @@ def aggregate(base,rule):
     if rule=="15min":
         return base.copy()
     z=base.set_index("timestamp")
+    required_bars={"1h":4,"4h":16,"1D":96}[rule]
     d=z.resample(rule,label="right",closed="left").agg(
       open=("open","first"),high=("high","max"),low=("low","min"),
-      close=("close","last"),volume=("volume","sum")).dropna().reset_index()
+      close=("close","last"),volume=("volume","sum"),bars=("close","count")).dropna().reset_index()
+    # Discard partial higher-timeframe candles; only complete groups of 15m bars are valid.
+    d=d[d.bars==required_bars].drop(columns=["bars"]).reset_index(drop=True)
     # Keep candle timestamps at their OPEN; the close time is open + timeframe.
     d["timestamp"]=d.timestamp-pd.Timedelta(rule)
     return d
