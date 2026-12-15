@@ -13,9 +13,9 @@ This research system runs from the `strategy-lab` branch. The workflow definitio
 
 ## Universe
 
-- All Binance USD-M USDT perpetual contracts, excluding dated contracts.
-- Eligible only when the rolling 24-hour ticker quote turnover field `q` is at least 10,000,000 USDT.
-- Missing ticker responses are reported as an incomplete universe; they are never silently treated as zero volume or as a complete scan.
+- All active Binance USD-M contracts settled in USDT with perpetual contract types (`PERPETUAL` and `TRADIFI_PERPETUAL`); dated delivery contracts are excluded. When exchange metadata is available, the workflow filters `status=TRADING`, `quoteAsset=USDT`, and the perpetual contract type.
+- Eligible only when rolling 24-hour quote turnover is at least 10,000,000 USDT (`quoteVolume` from the REST snapshot or `q` from WebSocket ticker events).
+- The collector first attempts Binance public `exchangeInfo` and 24-hour ticker snapshots. If REST is region-blocked or unavailable, it falls back to official WebSocket discovery and per-symbol ticker streams. Missing ticker responses are reported as an incomplete universe; they are never silently treated as zero volume or as a complete scan.
 
 ## Data collection
 
