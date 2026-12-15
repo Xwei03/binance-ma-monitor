@@ -1,0 +1,79 @@
+name: Binance WebSocket Test
+
+on:
+  workflow_dispatch:
+
+concurrency:
+  group: binance-ws-test
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    timeout-minutes: 3
+    steps:
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+
+      - name: Install WebSocket client
+        run: pip install websocket-client
+
+      - name: Test Binance USD-M Futures live klines
+        run: |
+          python - <<'PY'
+          import json
+          import time
+          import websocket
+
+          symbol = "btcusdt"
+          intervals = ["15m", "1h", "4h", "1d"]
+          streams = "/".join(f"{symbol}@kline_{interval}" for interval in intervals)
+          url = f"wss://fstream.binance.com/market/stream?streams={streams}"
+
+          print("Connecting to Binance USD-M Futures WebSocket...")
+          print("Endpoint:", url)
+          ws = websocket.create_connection(url, timeout=15)
+          print("CONNECTED")
+
+          received = {}
+          deadline = time.time() + 90
+
+          try:
+              while time.time() < deadline and len(received) < len(intervals):
+                  try:
+                      raw = ws.recv()
+                  except websocket.WebSocketTimeoutException:
+                      continue
+
+                  msg = json.loads(raw)
+                  data = msg.get("data", {})
+                  k = data.get("k", {})
+                  interval = k.get("i")
+                  if data.get("e") != "kline" or interval not in intervals:
+                      continue
+
+                  received[interval] = {
+                      "event_time": data.get("E"),
+                      "open": k.get("o"),
+                      "high": k.get("h"),
+                      "low": k.get("l"),
+                      "close": k.get("c"),
+                      "volume": k.get("v"),
+                      "is_closed": k.get("x"),
+                  }
+                  print(f"RECEIVED {interval}: {json.dumps(received[interval])}")
+
+              missing = [i for i in intervals if i not in received]
+              if missing:
+                  raise SystemExit("FAILED: no live kline received for: " + ", ".join(missing))
+
+              print("SUCCESS: live kline updates received for all four intervals.")
+          finally:
+              ws.close()
+              print("WebSocket closed.")
+          PY
