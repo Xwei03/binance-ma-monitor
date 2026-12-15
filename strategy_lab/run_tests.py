@@ -95,15 +95,17 @@ def signals(x,higher_labels):
     }
 
 def backtest(x,pair):
-    longs,shorts=pair; trades=[]
+    longs,shorts=pair; trades=[]; trade_samples=[]; next_free=0
     idx=np.flatnonzero((longs|shorts).fillna(False).to_numpy())
     for i in idx:
-        if i+1>=len(x) or pd.isna(x.atr.iloc[i]) or x.atr.iloc[i]<=0: continue
+        if i+1>=len(x) or i+1<next_free or pd.isna(x.atr.iloc[i]) or x.atr.iloc[i]<=0: continue
         side=1 if bool(longs.iloc[i]) else -1
-        entry=float(x.open.iloc[i+1])*(1+SLIPPAGE*side)
+        entry_bar=i+1
+        raw_entry=float(x.open.iloc[entry_bar])
+        entry=raw_entry*(1+SLIPPAGE*side)
         atr=float(x.atr.iloc[i]); stop=entry-side*1.5*atr; target=entry+side*2.5*atr
         end=min(i+1+HOLD_BARS,len(x)-1); exit_price=None; reason="time"; exit_i=end
-        for j in range(i+1,end+1):
+        for j in range(entry_bar,end+1):
             hi,lo=float(x.high.iloc[j]),float(x.low.iloc[j])
             hit_sl=(lo<=stop) if side==1 else (hi>=stop)
             hit_tp=(hi>=target) if side==1 else (lo<=target)
@@ -111,10 +113,24 @@ def backtest(x,pair):
             if hit_tp: exit_price,reason,exit_i=target,"target",j; break
         if exit_price is None: exit_price=float(x.close.iloc[exit_i])
         exit_price*=1-SLIPPAGE*side
-        trades.append((side*(exit_price/entry-1)-2*FEE,reason))
+        net=side*(exit_price/entry-1)-2*FEE
+        trades.append((net,reason))
+        next_free=exit_i+1
+        trade_samples.append({
+          "signal_time":x.timestamp.iloc[i].isoformat(),"side":"LONG" if side==1 else "SHORT",
+          "signal_candle":{"open":float(x.open.iloc[i]),"high":float(x.high.iloc[i]),"low":float(x.low.iloc[i]),"close":float(x.close.iloc[i]),"volume":float(x.volume.iloc[i])},
+          "prior_range":{"high":None if pd.isna(x.prior_high.iloc[i]) else float(x.prior_high.iloc[i]),"low":None if pd.isna(x.prior_low.iloc[i]) else float(x.prior_low.iloc[i])},
+          "atr":atr,"relative_volume":None if pd.isna(x.vol_ratio.iloc[i]) else float(x.vol_ratio.iloc[i]),
+          "entry_time":x.timestamp.iloc[entry_bar].isoformat(),
+          "entry_candle":{"open":float(x.open.iloc[entry_bar]),"high":float(x.high.iloc[entry_bar]),"low":float(x.low.iloc[entry_bar]),"close":float(x.close.iloc[entry_bar])},
+          "entry_price_with_slippage":round(entry,12),"stop":round(stop,12),"target":round(target,12),
+          "exit_time":x.timestamp.iloc[exit_i].isoformat(),
+          "exit_candle":{"open":float(x.open.iloc[exit_i]),"high":float(x.high.iloc[exit_i]),"low":float(x.low.iloc[exit_i]),"close":float(x.close.iloc[exit_i])},
+          "exit_price_with_slippage":round(exit_price,12),"exit_reason":reason,"net_return_pct":round(net*100,4)
+        })
     if not trades:
         return {"trades":0,"win_rate_pct":None,"profit_factor":None,"net_return_pct":0.0,
-          "max_drawdown_pct":0.0,"gross_profit_pct":0.0,"gross_loss_pct":0.0}
+          "max_drawdown_pct":0.0,"gross_profit_pct":0.0,"gross_loss_pct":0.0,"trade_samples":[]}
     r=np.array([t[0] for t in trades]); eq=np.cumprod(1+r)
     peak=np.maximum.accumulate(np.r_[1.,eq])[1:]
     wins=r[r>0]; losses=r[r<0]
@@ -127,8 +143,8 @@ def backtest(x,pair):
       "gross_profit_pct":round(gp,3),"gross_loss_pct":round(gl,3),
       "stop_count":sum(t[1]=="stop" for t in trades),
       "target_count":sum(t[1]=="target" for t in trades),
-      "time_exit_count":sum(t[1]=="time" for t in trades)}
-
+      "time_exit_count":sum(t[1]=="time" for t in trades),
+      "trade_samples":trade_samples[-50:],"trade_samples_truncated":len(trade_samples)>50}
 def summarize(rows):
     if not rows: return {"symbols_tested":0,"total_trades":0}
     valid=[v for v in rows.values() if v.get("trades",0)>0]
@@ -183,6 +199,7 @@ def main():
       "data_quality":collection,
       "assumptions":{"fee_per_side":FEE,"slippage_per_side":SLIPPAGE,"stop_atr":1.5,"target_atr":2.5,
         "max_hold_bars":HOLD_BARS,"same_candle_stop_target":"stop first",
+        "position_overlap":"one open position per symbol/strategy/timeframe; signals during an open trade are skipped",
         "higher_timeframe_alignment":"Only completed higher-timeframe candles are merged."},
       "warnings":[
         "Current-universe filtering creates survivorship bias in historical results.",
