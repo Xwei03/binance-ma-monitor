@@ -180,18 +180,69 @@ def fetch_ticker_batch(batch_id, symbols):
     return {"batch":batch_id,"tickers":latest,"missing_symbols":missing,"errors":errors}
 
 def discover():
-    symbols, raw_count = discover_symbols()
-    batches = list(chunks(symbols, MAX_STREAMS))
-    ticker_results = []
-    with concurrent.futures.ThreadPoolExecutor(max_workers=min(8, max(1, len(batches)))) as pool:
-        futures = [pool.submit(fetch_ticker_batch, i + 1, b) for i, b in enumerate(batches)]
-        for f in concurrent.futures.as_completed(futures):
-            ticker_results.append(f.result())
+    exchange_info_error = None
+    try:
+        info = json.loads(get_bytes("https://fapi.binance.com/fapi/v1/exchangeInfo", timeout=8))
+        rows = info.get("symbols", [])
+        symbols = sorted({
+            row["symbol"] for row in rows
+            if row.get("status") == "TRADING"
+            and row.get("quoteAsset") == "USDT"
+            and row.get("contractType") in ("PERPETUAL", "TRADIFI_PERPETUAL")
+        })
+        if not symbols:
+            raise RuntimeError("Binance exchangeInfo returned no active USDT perpetual contracts.")
+        symbol_source = "Binance USD-M /fapi/v1/exchangeInfo: TRADING + USDT + PERPETUAL/TRADIFI_PERPETUAL"
+        raw_count = len(rows)
+    except Exception as exc:
+        exchange_info_error = f"{type(exc).__name__}: {exc}"
+        symbols, raw_count = discover_symbols()
+        symbol_source = "Binance USD-M !markPrice@arr@1s WebSocket fallback (st=1, USDT suffix, no dated contracts)"
+
     ticker_map = {}
-    missing = []
-    for result in ticker_results:
-        ticker_map.update(result["tickers"])
-        missing.extend(result["missing_symbols"])
+    ticker_rest_error = None
+    try:
+        ticker_rows = json.loads(get_bytes("https://fapi.binance.com/fapi/v1/ticker/24hr", timeout=8))
+        symbol_set = set(symbols)
+        for item in ticker_rows:
+            symbol = item.get("symbol")
+            if symbol not in symbol_set:
+                continue
+            try:
+                quote_volume = float(item.get("quoteVolume", "nan"))
+            except (TypeError, ValueError):
+                continue
+            if pd.notna(quote_volume):
+                ticker_map[symbol] = {
+                    "symbol":symbol,
+                    "quote_volume_24h_usdt":quote_volume,
+                    "event_time":item.get("closeTime"),
+                    "source":"Binance REST /fapi/v1/ticker/24hr"
+                }
+    except Exception as exc:
+        ticker_rest_error = f"{type(exc).__name__}: {exc}"
+
+    rest_ticker_count = len(ticker_map)
+    received_symbols = {value["symbol"] for value in ticker_map.values()}
+    missing_before_ws = sorted(set(symbols) - received_symbols)
+    ticker_results = []
+    if missing_before_ws:
+        batches = list(chunks(missing_before_ws, MAX_STREAMS))
+        with concurrent.futures.ThreadPoolExecutor(max_workers=min(8, max(1, len(batches)))) as pool:
+            futures = [pool.submit(fetch_ticker_batch, i + 1, batch) for i, batch in enumerate(batches)]
+            for future in concurrent.futures.as_completed(futures):
+                ticker_results.append(future.result())
+        for result in ticker_results:
+            ticker_map.update(result["tickers"])
+
+    missing = sorted(set(symbols) - {value["symbol"] for value in ticker_map.values()})
+    if ticker_rest_error:
+        ticker_source = "Binance per-symbol WebSocket @ticker fallback"
+    elif missing_before_ws:
+        ticker_source = "Binance REST 24hr snapshot + per-symbol WebSocket fallback"
+    else:
+        ticker_source = "Binance REST /fapi/v1/ticker/24hr snapshot"
+
     eligible_tickers = sorted(
         [x for x in ticker_map.values() if x["quote_volume_24h_usdt"] >= THRESHOLD],
         key=lambda x: x["symbol"]
@@ -199,22 +250,30 @@ def discover():
     eligible = [x["symbol"] for x in eligible_tickers]
     if not eligible:
         raise RuntimeError("No eligible symbols; refusing to run an empty or guessed universe.")
+
     DATA.mkdir(parents=True, exist_ok=True)
     (DATA.parent / "universe.txt").write_text("\n".join(eligible) + "\n", encoding="utf-8")
     (DATA.parent / "universe.json").write_text(json.dumps({
         "as_of": utc_now().isoformat(),
-        "source": "Binance USD-M markPrice + per-symbol 24hrTicker quote volume q",
+        "symbol_source": symbol_source,
+        "exchange_info_rest_error": exchange_info_error,
+        "volume_source": ticker_source,
+        "ticker_rest_error": ticker_rest_error,
         "window": "rolling 24 hours",
         "threshold_usdt": THRESHOLD,
         "discovered_symbols": len(symbols),
         "ticker_received": len(ticker_map),
-        "ticker_missing": sorted(missing),
+        "ticker_rest_received": rest_ticker_count,
+        "ticker_websocket_fallback_count": len(ticker_map) - rest_ticker_count,
+        "ticker_missing": missing,
         "eligible_symbols": eligible,
         "eligible_tickers": eligible_tickers,
         "eligible_count": len(eligible),
         "universe_incomplete": bool(missing)
     }, ensure_ascii=False, indent=2), encoding="utf-8")
-    print(f"USD-M symbols={len(symbols)}, ticker_received={len(ticker_map)}, eligible >=10M USDT={len(eligible)}")
+    print(f"USD-M USDT perpetuals={len(symbols)}, ticker_received={len(ticker_map)}, eligible >=10M USDT={len(eligible)}")
+    print(f"Symbol source: {symbol_source}")
+    print(f"Ticker source: {ticker_source}; REST rows={rest_ticker_count}; missing={len(missing)}")
     return eligible
 
 def ensure_history(symbol):
@@ -417,7 +476,12 @@ def collect(target_close_ms):
     symbols_with_gaps = sorted(s for s,v in symbol_coverage.items() if v.get("gap_count",0) > 0)
     report = {
         "started_at":started_at,"finished_at":utc_now().isoformat(),
-        "universe_source":"Binance USD-M USDT perpetuals; rolling 24h ticker quote volume q",
+        "universe_source":universe.get("symbol_source"),
+        "volume_source":universe.get("volume_source"),
+        "exchange_info_rest_error":universe.get("exchange_info_rest_error"),
+        "ticker_rest_error":universe.get("ticker_rest_error"),
+        "ticker_rest_received_count":universe.get("ticker_rest_received",0),
+        "ticker_websocket_fallback_count":universe.get("ticker_websocket_fallback_count",0),
         "volume_threshold_usdt":THRESHOLD,"eligible_symbols":symbols,
         "eligible_ticker_details":universe.get("eligible_tickers",[]),
         "ticker_received_count":universe.get("ticker_received",0),
