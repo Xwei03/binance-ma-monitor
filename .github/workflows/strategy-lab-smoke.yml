@@ -2,18 +2,18 @@ name: Strategy Lab - Binance Real Market Tests
 
 on:
   schedule:
-    # Listen 10 minutes before each target close; strategy runs at close + 5m.
-    # Separate entries preserve the intended target even when a scheduled run is delayed.
-    - cron: '50 * * * *' # target next hour 00:00 close -> test at :05
-    - cron: '5 * * * *'  # target :15 close -> test at :20
-    - cron: '20 * * * *' # target :30 close -> test at :35
-    - cron: '35 * * * *' # target :45 close -> test at :50
+    # Run five minutes after each completed 15m candle.
+    # Separate entries preserve each target candle when a run is delayed.
+    - cron: '5 * * * *'  # target :00 close
+    - cron: '20 * * * *' # target :15 close
+    - cron: '35 * * * *' # target :30 close
+    - cron: '50 * * * *' # target :45 close
   workflow_dispatch:
 
-# Each scheduled slot gets its own runner. Do not let GitHub replace pending
-# runs in a shared concurrency group; each run has isolated workspace/cache writes.
+# Keep quarter-hour slots in separate concurrency lanes so one slot cannot
+# replace another slot's pending run. Each run has isolated workspace/cache writes.
 concurrency:
-  group: strategy-lab-market-data-${{ github.run_id }}
+  group: strategy-lab-${{ github.event.schedule || github.run_id }}
   cancel-in-progress: false
 
 permissions:
@@ -96,22 +96,23 @@ jobs:
           from datetime import datetime, timedelta, timezone
           now = datetime.now(timezone.utc).replace(second=0, microsecond=0)
           if os.environ.get("GITHUB_EVENT_NAME") == "workflow_dispatch":
-              minute = (now.minute // 15 + 1) * 15
-              close = now.replace(minute=0) + timedelta(minutes=minute)
+              # Manual runs target the most recently closed quarter-hour candle.
+              minute = (now.minute // 15) * 15
+              close = now.replace(minute=minute)
           else:
               schedule = os.environ.get("GITHUB_EVENT_SCHEDULE", "")
-              if schedule == "50 * * * *":
-                  close = now.replace(minute=0) + (timedelta(hours=1) if now.minute >= 50 else timedelta(0))
-              elif schedule == "5 * * * *":
-                  close = now.replace(minute=15)
+              if schedule == "5 * * * *":
+                  close = now.replace(minute=0)
               elif schedule == "20 * * * *":
-                  close = now.replace(minute=30)
+                  close = now.replace(minute=15)
               elif schedule == "35 * * * *":
+                  close = now.replace(minute=30)
+              elif schedule == "50 * * * *":
                   close = now.replace(minute=45)
               else:
                   raise SystemExit(f"Unknown schedule entry {schedule!r}; refusing to guess a candle.")
-              # A delayed run still targets its own scheduled candle; the collector
-              # will use the verified REST fallback if its WebSocket subscription was late.
+              # Each job starts at close + 5m and requests that exact closed candle.
+              # A delayed start retains the scheduled candle timestamp.
           tf = ["15m"]
           if close.minute == 0:
               tf.append("1h")
@@ -127,7 +128,7 @@ jobs:
           GITHUB_EVENT_NAME: ${{ github.event_name }}
           GITHUB_EVENT_SCHEDULE: ${{ github.event.schedule }}
 
-      - name: Collect verified closed Binance candles; evaluate at target close plus five minutes
+      - name: Collect exact closed Binance candles; evaluate at target close plus five minutes
         id: collect
         run: |
           python strategy_lab/binance_data.py collect --target-close-ms "${{ steps.target.outputs.target_close_ms }}"
