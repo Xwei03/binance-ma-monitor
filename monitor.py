@@ -1,18 +1,15 @@
 import os, time, json, random, math, requests, pandas as pd
 from datetime import datetime, timezone, timedelta
-
 BASE = "https://fapi.binance.com"
 WEBHOOK = os.getenv("FEISHU_WEBHOOK", "")
 BJ_TZ = timezone(timedelta(hours=8))
 STATE = "bus_state.json"
-
 UAS = [
     "Mozilla/5.0 (Windows NT 10.0; Win64; x64) Chrome/120.0.0.0 Safari/537.36",
     "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) Safari/605.1.15",
     "Mozilla/5.0 (Windows NT 10.0; Win64; x64; rv:121.0) Gecko/20100101 Firefox/121.0",
     "Mozilla/5.0 (X11; Linux x86_64) Chrome/119.0.0.0 Safari/537.36"
 ]
-
 TF = {"1H": ("1H", 500, 73, 6), "1D": ("1D", 300, 72, 4)}
 MAX_HOLD = {"1H": 100, "1D": 30}
 CHASE_ATR = {"1H": 2.5, "1D": 1.5}
@@ -21,13 +18,12 @@ GAP_CAP = {"1H": 0.04, "1D": 0.10}
 DEDUP_BARS, COOL_BARS = 8, 12
 KEEP_SENT_DAYS, KEEP_RESULT_DAYS = 110, 7
 MAX_SEND_PER_SCAN, MAX_LIVE, MIN_VOL, MAX_SHADOW = 20, 20, 10000000, 300
-
 CN = {"1H": "1小时", "1D": "1天"}
 DIR = {"LONG": "做多", "SHORT": "做空"}
 TYP = {
-    "PREPARE_R": "埋伏确认", 
+    "PREPARE_R": "埋伏确认",
     "PREPARE_C": "埋伏候选",
-    "TREND_R": "趋势确认", 
+    "TREND_R": "趋势确认",
     "TREND_C": "趋势候选",
     "BREAKOUT": "突破",
     "LAB_A": "实验室A基线突破",
@@ -158,8 +154,7 @@ def atr(d):
 
 def find_swing_levels(d, tf, p, side, use_close=True, av=None):
     n_l, n_r = 5, (2 if tf == "1H" else 3)
-    look = 500 if tf == "1H" else 90 
-    
+    look = 500 if tf == "1H" else 90
     arr_h, arr_l, arr_o, arr_c, arr_v = d.h.iloc[-look:-1].values, d.l.iloc[-look:-1].values, d.o.iloc[-look:-1].values, d.c.iloc[-look:-1].values, d.v.iloc[-look:-1].values
     m = len(arr_h)
     if m < n_l + n_r + 1: return []
@@ -182,7 +177,6 @@ def find_swing_levels(d, tf, p, side, use_close=True, av=None):
             price = arr_l[i]
             hits = int(((arr_l > price - price*0.005) & (arr_l < price + price*0.005)).sum())
             cands.append((price, (arr_v[i] / avg_vol) * (1 + (i/m)) + hits * 0.5, i))
-            
     if not cands: return []
     cands.sort(key=lambda x: -x[1])
     used, merged = [False] * len(cands), []
@@ -196,7 +190,6 @@ def find_swing_levels(d, tf, p, side, use_close=True, av=None):
                 group.append(cands[j][0]); used[j] = True
                 max_idx = max(max_idx, cands[j][2])
         merged.append((sum(group)/len(group), score, max_idx))
-        
     merged = [x for x in merged if x[1] >= 0.5]
     merged.sort(key=lambda x: -x[2])
     return [(float(price), float(score)) for price, score, _ in merged]
@@ -208,11 +201,11 @@ def calc_sl(d, tf, p, side, a, sl_type="2k"):
         if side == "LONG":
             sup = find_swing_levels(d, tf, p, "sup", use_close=False)
             if not sup: return min(d.l.iloc[-1], d.l.iloc[-2]) - 1.5 * a
-            return sup[0][0] - a 
+            return sup[0][0] - a
         else:
             res = find_swing_levels(d, tf, p, "res", use_close=False)
             if not res: return max(d.h.iloc[-1], d.h.iloc[-2]) + 1.5 * a
-            return res[0][0] + a 
+            return res[0][0] + a
 
 def btc(bar):
     if bar in btc_cache: return btc_cache[bar]
@@ -229,48 +222,41 @@ def get_btc_direction():
         d4 = candles("BTC-USDT-SWAP", "4H", 100)
         if d4 is None or len(d4) < 60:
             return "MID"
-        
         p = d4.c.iloc[-1]
         e20s = ema(d4.c, 20)
         e60s = ema(d4.c, 60)
         e20 = e20s.iloc[-1]
         e60 = e60s.iloc[-1]
         a = atr(d4).iloc[-1]
-        
         if pd.isna(a) or a <= 0:
             return "MID"
-        
         diff = abs(e20 - e60)
         slope20 = e20 - e20s.iloc[-4]
         slope60 = e60 - e60s.iloc[-7]
-        
         long_cond = (
-            p > e20 and 
-            e20 > e60 and 
+            p > e20 and
+            e20 > e60 and
             (diff > 0.22 * a or slope20 > 0.12 * a) and
             slope60 >= -0.05 * a
         )
-        
         short_cond = (
-            p < e20 and 
-            e20 < e60 and 
+            p < e20 and
+            e20 < e60 and
             (diff > 0.22 * a or slope20 < -0.12 * a) and
             slope60 <= 0.05 * a
         )
-        
         if long_cond:
             return "LONG"
         elif short_cond:
             return "SHORT"
         return "MID"
-        
     except Exception:
         return "MID"
 
 def get_btc_vol_status():
     try:
         d4 = candles("BTC-USDT-SWAP", "4H", 100)
-        if d4 is None or len(d4) < 50: return "MID" 
+        if d4 is None or len(d4) < 50: return "MID"
         a = atr(d4)
         recent_atr = a.iloc[-30:].dropna()
         if len(recent_atr) < 20: return "MID"
@@ -288,11 +274,9 @@ def h4_filter(sym):
     a4 = atr(d4).iloc[-1]
     if pd.isna(a4) or a4 <= 0: return 0
     o, c, amp = d4.o.iloc[-1], d4.c.iloc[-1], d4.h.iloc[-1] - d4.l.iloc[-1]
-    
     body = abs(c - o)
     if body < 0.5 * a4:
         return 0
-        
     if amp > 1.5 * a4:
         return 1 if c > o else -1 if c < o else 0
     return 0
@@ -444,15 +428,33 @@ def post(txt):
     return False
 
 def post_long(lines, max_len=1500, gap=2.0):
+    # 每条飞书日报都保留“警报”，并限制单条长度。
+    prefix = "🚨 警报 日报"
+    limit = max(200, max_len - 80)
     batches, cur, cur_len = [], [], 0
-    for line in lines:
-        if cur_len + len(line) + 1 > max_len and cur: batches.append(cur); cur, cur_len = [], 0
-        cur.append(line); cur_len += len(line) + 1
-    if cur: batches.append(cur)
+    for raw in lines:
+        line = str(raw)
+        while len(line) > limit:
+            if cur:
+                batches.append(cur)
+                cur, cur_len = [], 0
+            batches.append([line[:limit]])
+            line = line[limit:]
+        if cur and cur_len + len(line) + 1 > limit:
+            batches.append(cur)
+            cur, cur_len = [], 0
+        if line:
+            cur.append(line)
+            cur_len += len(line) + 1
+    if cur:
+        batches.append(cur)
     total, ok = len(batches), True
     for idx, batch in enumerate(batches, 1):
-        if not post(f"🚨 警报 日报（第{idx}/{total}批）\n" + "\n".join(batch) if total > 1 else "\n".join(batch)): ok = False
-        if idx < total: time.sleep(gap)
+        msg = f"{prefix}（第{idx}/{total}批）\n" + "\n".join(batch)
+        if not post(msg):
+            ok = False
+        if idx < total:
+            time.sleep(gap)
     return ok
 
 def clean(st):
@@ -471,7 +473,6 @@ def clean(st):
             post_rows = item.get("post", []) or []
             moved_to_post = [x for x in pre_rows if int(x.get("ts", 0)) > sig_ts]
             item["pre"] = [x for x in pre_rows if int(x.get("ts", 0)) <= sig_ts][-100:]
-
             # Merge migrated rows with post, de-duplicate by candle timestamp, and sort.
             post_by_ts = {}
             for row in post_rows + moved_to_post:
@@ -491,7 +492,6 @@ def daily_report(st):
     tw, tl, te, tto, tbe = 0, 0, 0, 0, 0
     combos = [(tf, t, f"{tf}{TYP[t]}") for tf in ("1H", "1D") for t in ("PREPARE_R", "PREPARE_C", "TREND_R", "TREND_C", "BREAKOUT")]
     lv = st.get("live", [])
-    
     for tf, typ, lb in combos:
         sub = [r for r in rs if r.get("tf") == tf and r.get("type") == typ]
         w, l, be, e, to = [sum(1 for r in sub if r["result"] == x) for x in ["WIN", "LOSS", "BE", "ERROR", "TIMEOUT"]]
@@ -500,12 +500,10 @@ def daily_report(st):
         wa, la, lpa, ta = [sum(x)/len(x) if x else 0 for x in [wm, lm, lmp, tm]]
         t = w + l; tw += w; tl += l; tbe += be; te += e; tto += to
         L.append(f"警报 {lb}：止盈{w} 保本{be} 止损{l} 超时{to}(不计胜率) 在追{p} 胜率{(w/t*100) if t else 0:.0f}% MFE均 胜{wa:.2f}% 负{la:.2f}%({lpa:.0f}%) 超{ta:.2f}%")
-        
     allwm, alllm, alltm, alllmp = [[r["mfe" if i != 3 else "mfe_pct"] for r in rs if r["result"] == res and ("mfe" in r if i != 3 else "mfe_pct" in r)] for i, res in enumerate(["WIN", "LOSS", "TIMEOUT", "LOSS"])]
     wa, la, lpa, ta = [sum(x)/len(x) if x else 0 for x in [allwm, alllm, alllmp, alltm]]
     L.append(f"警报 合计：止盈{tw} 保本{tbe} 止损{tl} 超时{tto}(不计胜率) 在追{len(lv)} 胜率{(tw/(tw+tl)*100) if (tw+tl) else 0:.0f}% MFE均 胜{wa:.2f}% 负{la:.2f}%({lpa:.0f}%) 超{ta:.2f}%")
     L.append(f"警报 统计时间：{now_bj().strftime('%Y-%m-%d %H:%M:%S')}")
-
     if sh or st.get("shadow"):
         L.append(f"\n👻 影子单统计（大盘方向 / 低波 / 策略实验室）")
         groups = {}
@@ -520,7 +518,6 @@ def daily_report(st):
                 t_close = datetime.fromtimestamp(r["rec_ts"]/1000, BJ_TZ).strftime("%m-%d %H:%M") if r.get("rec_ts") else ""
                 mae = f" 险情{r.get('mae_pct',0):.0f}%" if "mae_pct" in r else ""
                 L.append(f"    {r['tf']}{TYP.get(r['type'],r['type'])} {r['sym'].replace('-USDT-SWAP','')} {DIR.get(r.get('dir',''),'?')} 分{r.get('score',0)} 入{r.get('entry',0):.8g} 损{r.get('orig_sl', r.get('sl',0)):.8g} 盈{r.get('tp',0):.8g} 影子组[{k}] MFE={r['mfe']}% 进度{r.get('mfe_pct',0):.0f}%{mae} 开:{t_open} {'超时:' if r['result']=='TIMEOUT' else '平:'}{t_close}")
-
         sh_live = st.get("shadow", [])
         if sh_live:
             L.append(f"\n👻 影子在跟明细（{len(sh_live)}条）：")
@@ -528,8 +525,7 @@ def daily_report(st):
                 t_open = datetime.fromtimestamp((s.get("alert_ts") or s.get("sent_ts"))/1000, BJ_TZ).strftime("%m-%d %H:%M") if (s.get("alert_ts") or s.get("sent_ts")) else ""
                 L.append(f"  {s['tf']}{TYP.get(s['type'],s['type'])} {s['sym'].replace('-USDT-SWAP','')} {DIR[s['dir']]} 分{s.get('score',0)} 入{s.get('entry',0):.8g} 损{s.get('orig_sl', s.get('sl',0)):.8g} 盈{s.get('tp',0):.8g} 影子组[{'+'.join(s.get('reasons',[]))}] 开:{t_open}")
         L.append(f"  影子在跟：{len(sh_live)}/{MAX_SHADOW} 条")
-
-    for title, sub_list, sort_key in [("🏆 止盈明细（{}条，按分数降序）：", [r for r in rs if r["result"]=="WIN" and "mfe" in r], lambda x:-x.get("score",0)), 
+    for title, sub_list, sort_key in [("🏆 止盈明细（{}条，按分数降序）：", [r for r in rs if r["result"]=="WIN" and "mfe" in r], lambda x:-x.get("score",0)),
                                       ("⏰ 超时明细（{}条，按止盈进度降序）：", [r for r in rs if r["result"]=="TIMEOUT" and "mfe" in r], lambda x:-x.get("mfe_pct",0)),
                                       ("📋 止损明细（{}条，按止盈进度降序，止盈=100%）：", [r for r in rs if r["result"]=="LOSS" and "mfe" in r], lambda x:-x.get("mfe_pct",0))]:
         if sub_list:
@@ -540,7 +536,6 @@ def daily_report(st):
                 tail = f"扫损{datetime.fromtimestamp(r['rec_ts']/1000,BJ_TZ).strftime('%m-%d %H:%M')}" if r["result"]=="LOSS" and r.get("rec_ts") else (f"超时{datetime.fromtimestamp(r['rec_ts']/1000,BJ_TZ).strftime('%m-%d %H:%M')}" if r["result"]=="TIMEOUT" and r.get("rec_ts") else "")
                 mae_str = f" 险情{r.get('mae_pct',0):.0f}%" if "mae_pct" in r else ""
                 L.append(f"  {r['tf']}{TYP.get(r['type'],r['type'])} {r['sym'].replace('-USDT-SWAP','')} {DIR.get(r.get('dir',''),'?')} 分数{r.get('score',0)} 入场{r.get('entry',0):.8g} 止损{r.get('sl',0):.8g} 止盈{r.get('tp',0):.8g} MFE={r['mfe']}% 进度{r.get('mfe_pct',0):.0f}%{mae_str} 开仓{t_str} {tail}")
-            
     live_rows = []
     for s in lv:
         tf = s.get("tf")
@@ -558,7 +553,6 @@ def daily_report(st):
         for s, pct in live_rows:
             t_str = datetime.fromtimestamp((s.get("alert_ts") or s.get("sent_ts"))/1000, BJ_TZ).strftime("%m-%d %H:%M") if (s.get("alert_ts") or s.get("sent_ts")) else ""
             L.append(f"  {s['tf']}{TYP.get(s['type'],s['type'])} {s['sym'].replace('-USDT-SWAP','')} {DIR[s['dir']]} 分数{s.get('score',0)} 入场{s.get('entry',0):.8g} 止损{s.get('sl',0):.8g}{'(已通知保本)' if s.get('be_sent') else ''} 止盈{s.get('tp',0):.8g} 进度{pct*100:.0f}% 开仓{t_str}")
-            
     if post_long(L): st["last_report"] = today; log("DAILY_REPORT", tw, tl, te, tto, len(lv))
 
 def try_res(sym, bar, side, sl, tp, ts0, ts1):
@@ -590,14 +584,11 @@ def prepare(d, tf, sym, st, sl_type="2k"):
     body = abs(p - d.o.iloc[-1]) / max(d.h.iloc[-1] - d.l.iloc[-1], av * .01)
     bs, h4_bias = btc(TF[tf][0]), h4_filter(sym)
     out = []
-
     gap_max = min(1.5 * av / p, (0.02 if tf == "1H" else 0.06))
     disc_l, disc_s = (0.985 if tf == "1H" else 0.97), (1.015 if tf == "1H" else 1.03)
-
     for side in ("LONG", "SHORT"):
         if (side == "LONG" and p <= d.o.iloc[-1]) or (side == "SHORT" and p >= d.o.iloc[-1]): continue
         if (side == "LONG" and h4_bias == -1) or (side == "SHORT" and h4_bias == 1): continue
-
         d_e20 = (p - e20.iloc[-1]) / p if side == "LONG" else (e20.iloc[-1] - p) / p
         if d_e20 < 0 or d_e20 > gap_max: continue
         if abs(e20.iloc[-1] - e60.iloc[-1]) > 1.0 * av or abs(e20.iloc[-1] - e60.iloc[-1]) < 0.2 * av: continue
@@ -605,23 +596,18 @@ def prepare(d, tf, sym, st, sl_type="2k"):
         if vr >= 2.0 or ar > 1.6 or body >= .65: continue
         if (side == "LONG" and bs < 0) or (side == "SHORT" and bs > 0): continue
         if (side == "LONG" and (p < e20.iloc[-1] or (e20.iloc[-1] - e20.iloc[-4]) < 0.05 * av)) or (side == "SHORT" and (p > e20.iloc[-1] or (e20.iloc[-4] - e20.iloc[-1]) < 0.05 * av)): continue
-        
         s = (18 if ar <= 1.0 else 14 if ar <= 1.2 else 10 if ar <= 1.5 else 6)
         s += (22 if d_e20 <= (.005 if tf=="1H" else .015) else 18 if d_e20 <= (.010 if tf=="1H" else .030) else 12 if d_e20 <= (.020 if tf=="1H" else .060) else 4)
         s += 23 + (14 if (.7 <= vr < 2.0 and vr3 >= 1.0) else 8 if (.6 <= vr < 2.0 and vr3 >= 0.9) else 4)
         s += 8 if ((bs > 0) if side=="LONG" else (bs < 0)) else 4 if bs == 0 else 0
         s += 5 if (body < .35 and ar <= 1) else 3 if body < .45 else 0
-
         need, need_rr = (73 if tf == "1H" else 72), (1.5 if tf == "1H" else 2.0)
         sl = calc_sl(d, tf, p, side, av, sl_type)
         if sl is None: continue
-        
         risk = (p - sl) if side == "LONG" else (sl - p)
         if risk <= 0: continue
-        
         cands = find_swing_levels(d, tf, p, "res" if side=="LONG" else "sup", use_close=False, av=av)
         has_wall = bool(cands)
-        
         if cands and s >= need:
             price1, _ = cands[0]
             cd1 = price1 * (disc_l if side=="LONG" else disc_s)
@@ -631,7 +617,6 @@ def prepare(d, tf, sym, st, sl_type="2k"):
                 if rr_r >= need_rr:
                     tp_r = cd1
                     out.append({"sym": sym, "tf": tf, "dir": side, "type": "PREPARE_R", "score": int(s), "entry": p, "sl": sl, "tp": cd1, "rr": rr_r, "anchor": int(d.ts.iloc[-11]), "hi": 0.0, "lo": 0.0, "vr": vr})
-            
             if tp_r is None and len(cands) > 1:
                 for price_x, _ in cands[1:]:
                     cdx = price_x * (disc_l if side=="LONG" else disc_s)
@@ -639,14 +624,12 @@ def prepare(d, tf, sym, st, sl_type="2k"):
                         rr_c = (cdx - p) / risk if side == "LONG" else (p - cdx) / risk
                         if rr_c >= need_rr:
                             out.append({"sym": sym, "tf": tf, "dir": side, "type": "PREPARE_C", "score": int(s), "entry": p, "sl": sl, "tp": cdx, "rr": rr_c, "anchor": int(d.ts.iloc[-11]), "hi": 0.0, "lo": 0.0, "vr": vr})
-                            break 
-                        
+                            break
         elif not has_wall and s >= need:
             tp = p + 2.0 * risk if side=="LONG" else p - 2.0 * risk
             rr = (tp - p) / risk if side == "LONG" else (p - tp) / risk
             if rr >= need_rr:
                 out.append({"sym": sym, "tf": tf, "dir": side, "type": "PREPARE_R", "score": int(s), "entry": p, "sl": sl, "tp": tp, "rr": rr, "anchor": int(d.ts.iloc[-11]), "hi": 0.0, "lo": 0.0, "vr": vr})
-            
     valid = [x for x in out if valid_trade_levels(x["dir"], x["entry"], x["sl"], x["tp"])]
     return max(valid, key=lambda x: x["score"]) if valid else None
 
@@ -662,7 +645,6 @@ def normal(d, tf, sym, st, sl_type="2k"):
     bs, h4_bias = btc(TF[tf][0]), h4_filter(sym)
     out, gap_max, chase_atr = [], min(2.5 * a / p, (0.04 if tf == "1H" else 0.10)), (2.5 if tf == "1H" else 1.5)
     disc_l, disc_s = (0.985 if tf == "1H" else 0.97), (1.015 if tf == "1H" else 1.03)
-
     def add(side, typ, sl, tp, need_rr):
         if not valid_trade_levels(side, p, sl, tp): return
         if (side == "LONG" and p <= d.o.iloc[-1]) or (side == "SHORT" and p >= d.o.iloc[-1]): return
@@ -674,10 +656,8 @@ def normal(d, tf, sym, st, sl_type="2k"):
         v = (5 if vr >= 5 else 15 if vr >= 4 else 25 if vr >= 2.5 else 30 if vr >= 1.5 else 15 if vr >= 1.0 else 5) if "TREND" in typ else (30 if 2 <= vr < 2.5 else 25 if 2.5 <= vr < 3 else 15 if vr >= 3 else 20 if vr >= 1.5 else 10 if vr >= 1.2 else 0)
         s = v + (25 if body >= .6 else 12 if body >= .45 else 0) + (20 if a > aa * 1.05 else 0) + (6 if bs == 0 else min(max(bs if side == "LONG" else -bs, 0), 15))
         if (side == "LONG" and p > e20) or (side == "SHORT" and p < e20): s += 10
-        
         if rr >= need_rr and s >= TF[tf][2]:
             out.append({"sym": sym, "tf": tf, "dir": side, "type": typ, "score": int(s), "entry": p, "sl": sl, "tp": tp, "rr": rr, "vr": vr})
-
     for side, cond, disc in [("LONG", p > e20 and p > e120 and e20 > e60 and abs(e20-e60) >= 0.1*a and e20s.iloc[-1] > e20s.iloc[-4] and (p - e20)/p < gap_max, disc_l),
                              ("SHORT", p < e20 and p < e120 and e20 < e60 and abs(e20-e60) >= 0.1*a and e20s.iloc[-1] < e20s.iloc[-4] and (e20 - p)/p < gap_max, disc_s)]:
         if cond:
@@ -687,7 +667,6 @@ def normal(d, tf, sym, st, sl_type="2k"):
                 if risk > 0:
                     cands = find_swing_levels(d, tf, p, "res" if side == "LONG" else "sup", use_close=False, av=a)
                     has_wall = bool(cands)
-                    
                     tp_r = None
                     if cands:
                         price1, _ = cands[0]
@@ -696,7 +675,6 @@ def normal(d, tf, sym, st, sl_type="2k"):
                             if (tp_temp - p if side == "LONG" else p - tp_temp) / risk >= 1.5:
                                 tp_r = tp_temp
                                 add(side, "TREND_R", sl_c, tp_r, 1.5)
-                    
                     if tp_r is None and len(cands) > 1:
                         for price_x, _ in cands[1:]:
                             tp_temp = min(price_x * disc, p + 5 * a) if side == "LONG" else max(price_x * disc, p - 5 * a)
@@ -704,15 +682,12 @@ def normal(d, tf, sym, st, sl_type="2k"):
                                 if (tp_temp - p if side == "LONG" else p - tp_temp) / risk >= 1.5:
                                     add(side, "TREND_C", sl_c, tp_temp, 1.5)
                                     break
-                                    
                     if not has_wall:
                         tp_c = p + 2.0 * risk if side == "LONG" else p - 2.0 * risk
                         add(side, "TREND_R", sl_c, tp_c, 1.5)
-
     hi, lo = d.h.iloc[-12:-2].max(), d.l.iloc[-12:-2].min()
     real_body = abs(p - d.o.iloc[-1]); real_body_safe = max(real_body, a * 0.01)
     uw, lw = d.h.iloc[-1] - max(p, d.o.iloc[-1]), min(p, d.o.iloc[-1]) - d.l.iloc[-1]
-
     if d.c.iloc[-2] > hi and d.l.iloc[-1] > hi and d.c.iloc[-1] > hi and real_body >= 0.2 * a and d.c.iloc[-1] <= hi + chase_atr * a and 1.5 <= vr < 8.0 and uw < real_body_safe * 0.5:
         if sl_type == "2k":
             sl_c = min(d.l.iloc[-1], d.l.iloc[-2]) - 1.5 * a
@@ -725,14 +700,12 @@ def normal(d, tf, sym, st, sl_type="2k"):
         else:
             sl_c = lo + 0.2 * a
         if sl_c > p: add("SHORT", "BREAKOUT", sl_c, p - 2.0 * (sl_c - p), 2.0)
-
     return max(out, key=lambda x: x["score"]) if out else None
 
 def signal(d, tf, sym, st, sl_type="2k"):
     p, n = prepare(d, tf, sym, st, sl_type), normal(d, tf, sym, st, sl_type)
     if p and n: return p if p["score"] >= n["score"] else n
     return p or n
-
 
 def strategy_lab_shadow(st, sym, tf, d):
     """Run A/B/C as the third shadow group using the same closed Binance candles."""
@@ -759,7 +732,6 @@ def strategy_lab_shadow(st, sym, tf, d):
     base["prior_low"] = base.low.rolling(20).min().shift(1)
     base["near_high"] = (base.prior_high-base.close).abs() <= .8*base.atr
     base["near_low"] = (base.close-base.prior_low).abs() <= .8*base.atr
-
     higher_labels = []
     higher_frames = {}
     higher_complete = True
@@ -781,7 +753,6 @@ def strategy_lab_shadow(st, sym, tf, d):
             direction="backward", allow_exact_matches=True
         ).drop(columns=["close_time"])
         higher_labels.append(label)
-
     row = base.iloc[-1]
     required = ["atr","ema20","ema50","vol_ratio","bb_rank","prior_high","prior_low"]
     if any(pd.isna(row[k]) for k in required) or float(row["atr"]) <= 0:
@@ -791,7 +762,6 @@ def strategy_lab_shadow(st, sym, tf, d):
     for label in higher_labels:
         up = up and bool(row[label+"_ema20"] > row[label+"_ema50"])
         dn = dn and bool(row[label+"_ema20"] < row[label+"_ema50"])
-
     close = float(row["close"])
     atr_now = float(row["atr"])
     candidates = []
@@ -807,7 +777,6 @@ def strategy_lab_shadow(st, sym, tf, d):
         candidates.append(("LAB_C","LONG"))
     if float(row["bb_rank"]) <= .20 and bool(row["near_low"]) and dn:
         candidates.append(("LAB_C","SHORT"))
-
     # Shadow fills use the just-closed signal candle's close; no exchange order is sent.
     signal_ts = int(row["timestamp"])
     shadow_bar = d.copy()
@@ -861,7 +830,6 @@ def check_live(st, is_shadow=False):
         f = d[d.ts > int(s.get("sent_ts") or s.get("anchor") or d.ts.iloc[-1])]
         if len(f) == 0: keep.append(s); continue
         review_update(st, s, d, is_shadow)
-
         sl, tp, side, typ, ent, tp_v = s["sl"], s["tp"], s["dir"], s.get("type",""), s.get("entry",0) or 0, s.get("tp",0) or 0
         res_status = None
         for _, r in f.iterrows():
@@ -869,21 +837,16 @@ def check_live(st, is_shadow=False):
             if hs and ht: res_status = {"LOSS":"LOSS", "WIN":"WIN"}.get(resolve(s["sym"], side, sl, tp, int(r.ts), int(r.ts) + (86400000 if tf=="1D" else 3600000), tf), "UNKNOWN"); break
             elif hs: res_status = "LOSS"; break
             elif ht: res_status = "WIN"; break
-                
         if res_status == "UNKNOWN": keep.append(s); continue
-        
         mfe = ((f.h.max() - ent) / ent) if (side == "LONG" and ent) else ((ent - f.l.min()) / ent) if ent else 0
         mfe_pct = ((f.h.max() - ent) if side=="LONG" else (ent - f.l.min())) / ((tp_v - ent) if side=="LONG" else (ent - tp_v)) if (ent and tp_v and tp_v!=ent) else 0
-            
         if res_status in ("LOSS", "WIN") or bars_since(d, int(s.get("sent_ts") or s.get("anchor") or d.ts.iloc[-1])) >= MAX_HOLD.get(tf, 100):
             if not is_shadow:
                 if res_status in ("LOSS", "WIN"): mark(st, s["sym"], tf, side, typ, d, "cool")
-                
                 _risk = abs(ent - sl) if ent and sl else 0
                 _mae_p = (max(0.0, ent - f.l.min()) if side == "LONG" else max(0.0, f.h.max() - ent)) if _risk > 0 else 0
                 mae = _mae_p / ent if ent else 0
                 mae_pct = _mae_p / _risk if _risk > 0 else 0
-                
                 rec(st, s, res_status if res_status in ("LOSS", "WIN") else "TIMEOUT", mfe, mfe_pct, mae, mae_pct)
             else:
                 _risk = abs(ent - s.get("orig_sl", s.get("sl", 0))) if ent else 0
@@ -910,10 +873,8 @@ def scan():
         save_state(st)
         write_review_export(st)
         return
-
     btc_dir = get_btc_direction()
     vol_status = get_btc_vol_status()
-
     for tf, (bar, n, _, _) in TF.items():
         if stop or not tf_run(tf): continue
         hits = []
@@ -923,52 +884,41 @@ def scan():
                 dd = candles(sym, bar, n)
                 if dd is None:
                     continue
-
                 # 影子单三：策略实验室 A/B/C；独立于正式信号，直接使用同一批 Binance K线。
                 try:
                     strategy_lab_shadow(st, sym, tf, dd)
                 except Exception as lab_error:
                     log(f"[LAB_SHADOW] {sym} {tf} {type(lab_error).__name__} {lab_error}")
-
                 # 信号只算一次
                 s = signal(dd, tf, sym, st, sl_type="2k")
                 if not s:
                     continue
-                
                 # 1. 实盘系统
                 if not (too_soon(st, s["sym"], tf, s["dir"], s["type"], dd, DEDUP_BARS) or any(lv.get("sym")==s["sym"] and lv.get("tf")==tf for lv in st.get("live", []))):
                     key = sdk(s["sym"], tf, s["dir"], s["type"])
                     if not (key in st.get("cool", {}) and bars_since(dd, int(st["cool"][key])) < COOL_BARS):
                         s["sent_ts"] = int(dd.ts.iloc[-1])
                         hits.append(s)
-
                 # 2. 影子系统A：大盘方向过滤版（只记录与明确BTC方向相同的信号）
                 dir_match = False
                 if btc_dir == "LONG" and s["dir"] == "LONG": dir_match = True
                 if btc_dir == "SHORT" and s["dir"] == "SHORT": dir_match = True
-
                 if dir_match:
                     if not shadow_exists(st, sym, tf, side=s["dir"], reason="大盘方向过滤版"):
                         rec_shadow(st, sym, tf, s["dir"], s["type"], s["entry"], s["sl"], s["tp"], ["大盘方向过滤版"], dd, s["score"])
-
                 # 3. 影子系统B：低波禁发版（BTC处于LOW时不记录通过信号）
                 if vol_status != "LOW":
                     if not shadow_exists(st, sym, tf, side=s["dir"], reason="低波禁发版"):
                         rec_shadow(st, sym, tf, s["dir"], s["type"], s["entry"], s["sl"], s["tp"], ["低波禁发版"], dd, s["score"])
-
             except Exception as e: log(f"[SCAN] {sym} {tf} {type(e).__name__} {e}")
-        
         hits.sort(key=lambda x: -x["score"])
-        
         cnt = 0
         for s in hits[:MAX_SEND_PER_SCAN]:
             if send_signal(st, s):
                 cnt += 1
-            time.sleep(.3) 
-            
+            time.sleep(.3)
         save_state(st)
         log(f"[{tf}] hits {len(hits)} sent {cnt}")
-
     write_review_export(st)
     save_state(st)
     print(now_bj().strftime("%H:%M:%S"), "完成")
