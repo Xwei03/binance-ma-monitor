@@ -11,7 +11,7 @@ UAS = [
     "Mozilla/5.0 (Windows NT 10.0; Win64; x64; rv:121.0) Gecko/20100101 Firefox/121.0",
     "Mozilla/5.0 (X11; Linux x86_64) Chrome/119.0.0.0 Safari/537.36"
 ]
-TF = {"1H": ("1H", 500, 73, 6), "1D": ("1D", 300, 72, 4)}
+TF = {"1H": ("1H", 300, 73, 6), "1D": ("1D", 300, 72, 4)}
 MAX_HOLD = {"1H": 100, "1D": 30}
 CHASE_ATR = {"1H": 2.5, "1D": 1.5}
 GAP_ATR = {"1H": 2.5, "1D": 2.5}
