@@ -2,6 +2,7 @@ name: Strategy Lab - Binance Real Market Tests
 
 on:
   schedule:
+    # Keep each cron separate: github.event.schedule identifies the paired slot.
     # Each 15m run is paired only with the higher timeframe due in that slot:
     # :05 = 15m + 1h; :20 = 15m (+ 4h on 4h closes);
     # :35 = 15m (+ 1d once daily); :50 = 15m only.
