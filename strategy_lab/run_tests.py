@@ -190,7 +190,7 @@ def summarize(rows):
 
 def main():
     ap=argparse.ArgumentParser()
-    ap.add_argument("--timeframes",default="15m,1h,4h,1d")
+    ap.add_argument("--timeframes",default="1h,1d")
     ap.add_argument("--allow-synthetic",action="store_true")
     args=ap.parse_args()
     selected=[v.strip() for v in args.timeframes.split(",") if v.strip()]
