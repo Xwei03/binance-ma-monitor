@@ -56,7 +56,11 @@ def tf_run(tf):
     return datetime.now(timezone.utc).hour == 0 if tf == "1D" else True
 
 def throttle():
-    wait = last_req[0] + (0.3 + random.random() * 0.3) - tidef get(path, p=None):
+    wait = last_req[0] + (0.3 + random.random() * 0.3) - time.time()
+    if wait > 0: time.sleep(wait)
+    last_req[0] = time.time()
+
+def get(path, p=None):
     global stop, BASE
     if stop: return
     for base in [BASE] + [x for x in BASES if x != BASE]:
