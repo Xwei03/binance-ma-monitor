@@ -2,18 +2,16 @@ name: Strategy Lab - Binance Real Market Tests
 
 on:
   schedule:
-    # Shadow tests aligned with production: 1h hourly, 1d once daily.
-    - cron: '5 * * * *'
-    - cron: '35 0 * * *'
+    # One run at each UTC hour; 00:00 evaluates 1h and 1d together.
+    - cron: '0 * * * *'
   workflow_dispatch:
     inputs:
       slot:
-        description: "UTC slot: hourly at :05 or daily at 00:35"
+        description: "UTC整点运行；00:00 同时测试 1小时和1天"
         required: true
         type: choice
         options:
-          - "5"
-          - "35"
+          - "0"
 
 # Keep hourly and daily shadow runs in separate concurrency lanes.
 concurrency:
@@ -104,36 +102,21 @@ jobs:
           slot = None
           if event_name == "workflow_dispatch":
               slot = os.environ.get("GITHUB_EVENT_INPUTS_SLOT", "")
-              if slot not in {"5", "35"}:
-                  raise SystemExit(f"Invalid dispatch slot {slot!r}; expected 5 (hourly) or 35 (daily).")
-              slot_minute = int(slot)
-              elapsed = (now.minute - slot_minute) % 60
-              if elapsed > 15:
-                  raise SystemExit(
-                      f"Fallback for slot :{slot_minute:02d} arrived {elapsed} minutes after its slot; "
-                      "refusing to test a stale or guessed candle."
-                  )
-              target_hour = now.replace(minute=0)
-              if now.minute < slot_minute:
-                  target_hour -= timedelta(hours=1)
-              close = target_hour.replace(minute=slot_minute - 5)
+              if slot != "0":
+                  raise SystemExit(f"Invalid dispatch slot {slot!r}; expected 0 (UTC hour).")
+              if now.minute > 15:
+                  raise SystemExit(f"Fallback arrived {now.minute} minutes after the UTC hour; refusing stale data.")
+              close = now.replace(minute=0)
           else:
-              if schedule == "5 * * * *":
+              if schedule == "0 * * * *":
                   close = now.replace(minute=0)
-                  slot = "5"
-              elif schedule == "35 0 * * *":
-                  close = now.replace(minute=30)
-                  slot = "35"
+                  slot = "0"
               else:
                   raise SystemExit(f"Unknown schedule entry {schedule!r}; refusing to guess a candle.")
-          slot_minute = int(slot)
-          # The collector retains 15m source candles; only 1h/1d are tested.
-          if slot_minute == 5:
-              tf = ["1h"]
-          elif slot_minute == 35 and close.hour == 0:
-              tf = ["1d"]
-          else:
-              raise SystemExit(f"Invalid hourly/daily lab slot :{slot_minute:02d}.")
+          # Every UTC hour tests 1h; the 00:00 run tests both 1h and 1d.
+          tf = ["1h"]
+          if close.hour == 0:
+              tf.append("1d")
           print(f"target_close_ms={int(close.timestamp() * 1000)}")
           print(f"timeframes={','.join(tf)}")
           print(f"target_close_utc={close.isoformat()}")
