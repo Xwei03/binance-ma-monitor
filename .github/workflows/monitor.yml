@@ -22,7 +22,7 @@ jobs:
     - name: Run
       env:
         FEISHU_WEBHOOK: ${{ secrets.FEISHU_WEBHOOK }}
-              run: python monitor.py
+      run: python monitor.py
     - name: Save state
       run: |
         git config user.name "github-actions[bot]"
