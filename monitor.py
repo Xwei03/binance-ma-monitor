@@ -131,7 +131,7 @@ def candles(sym, bar, n=300):
     if not isinstance(x, list) or not x: return
     try:
         rows = []
-        for a in reversed(x):
+        for a in x:
             # Binance kline: quote asset volume (index 7) keeps volume ratios
             # denominated in USDT, comparable across coins and candles.
             qv = float(a[7]) if len(a) > 7 else float(a[5])
