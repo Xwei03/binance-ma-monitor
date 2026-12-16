@@ -9,9 +9,7 @@ on:
         type: choice
         options:
           - "5"
-          - "20"
           - "35"
-          - "50"
 
 concurrency:
   group: strategy-lab-fallback-${{ inputs.slot }}
