@@ -29,7 +29,10 @@ TYP = {
     "PREPARE_C": "埋伏候选",
     "TREND_R": "趋势确认", 
     "TREND_C": "趋势候选",
-    "BREAKOUT": "突破"
+    "BREAKOUT": "突破",
+    "LAB_A": "实验室A基线突破",
+    "LAB_B": "实验室B量能多周期",
+    "LAB_C": "实验室C挤压预警"
 }
 cache, btc_cache, stop, last_req = {}, {}, False, [0.0]
 
@@ -730,6 +733,91 @@ def signal(d, tf, sym, st, sl_type="2k"):
     if p and n: return p if p["score"] >= n["score"] else n
     return p or n
 
+
+def strategy_lab_shadow(st, sym, tf, d):
+    """Run A/B/C as the third shadow group using the same closed Binance candles."""
+    if d is None or len(d) < 120:
+        return
+    duration = 3600000 if tf == "1H" else 86400000
+    base = d.rename(columns={"ts":"timestamp","o":"open","h":"high","l":"low","c":"close","v":"volume"}).copy()
+    base["decision_time"] = base["timestamp"] + duration
+    prev = base.close.shift(1)
+    tr = pd.concat([
+        base.high-base.low,
+        (base.high-prev).abs(),
+        (base.low-prev).abs()
+    ], axis=1).max(axis=1)
+    base["atr"] = tr.rolling(14, min_periods=14).mean()
+    base["ema20"] = base.close.ewm(span=20, adjust=False).mean()
+    base["ema50"] = base.close.ewm(span=50, adjust=False).mean()
+    base["vol_ratio"] = base.volume / base.volume.rolling(20).mean().shift(1)
+    mid = base.close.rolling(20).mean()
+    sd = base.close.rolling(20).std(ddof=0)
+    base["bb_width"] = (4 * sd / mid).replace([float("inf"), float("-inf")], float("nan"))
+    base["bb_rank"] = base.bb_width.rolling(100, min_periods=80).rank(pct=True)
+    base["prior_high"] = base.high.rolling(20).max().shift(1)
+    base["prior_low"] = base.low.rolling(20).min().shift(1)
+    base["near_high"] = (base.prior_high-base.close).abs() <= .8*base.atr
+    base["near_low"] = (base.close-base.prior_low).abs() <= .8*base.atr
+
+    higher_labels = []
+    higher_frames = {}
+    if tf == "1H":
+        higher_frames["4h"] = candles(sym, "4H", 100)
+        higher_frames["1d"] = candles(sym, "1D", 300)
+    for label, higher in higher_frames.items():
+        if higher is None or len(higher) < 55:
+            return
+        h = higher.rename(columns={"ts":"timestamp","c":"close"}).copy()
+        h[label+"_ema20"] = h.close.ewm(span=20, adjust=False).mean()
+        h[label+"_ema50"] = h.close.ewm(span=50, adjust=False).mean()
+        h["close_time"] = h.timestamp + (14400000 if label == "4h" else 86400000)
+        base = pd.merge_asof(
+            base.sort_values("decision_time"),
+            h[["close_time",label+"_ema20",label+"_ema50"]].sort_values("close_time"),
+            left_on="decision_time", right_on="close_time",
+            direction="backward", allow_exact_matches=True
+        ).drop(columns=["close_time"])
+        higher_labels.append(label)
+
+    row = base.iloc[-1]
+    required = ["atr","ema20","ema50","vol_ratio","bb_rank","prior_high","prior_low"]
+    if any(pd.isna(row[k]) for k in required) or float(row["atr"]) <= 0:
+        return
+    up = bool(row["ema20"] > row["ema50"])
+    dn = bool(row["ema20"] < row["ema50"])
+    for label in higher_labels:
+        up = up and bool(row[label+"_ema20"] > row[label+"_ema50"])
+        dn = dn and bool(row[label+"_ema20"] < row[label+"_ema50"])
+
+    close = float(row["close"])
+    atr_now = float(row["atr"])
+    candidates = []
+    if close > float(row["prior_high"]):
+        candidates.append(("LAB_A","LONG"))
+    if close < float(row["prior_low"]):
+        candidates.append(("LAB_A","SHORT"))
+    if close > float(row["prior_high"]) and float(row["vol_ratio"]) >= 1.5 and up:
+        candidates.append(("LAB_B","LONG"))
+    if close < float(row["prior_low"]) and float(row["vol_ratio"]) >= 1.5 and dn:
+        candidates.append(("LAB_B","SHORT"))
+    if float(row["bb_rank"]) <= .20 and bool(row["near_high"]) and up:
+        candidates.append(("LAB_C","LONG"))
+    if float(row["bb_rank"]) <= .20 and bool(row["near_low"]) and dn:
+        candidates.append(("LAB_C","SHORT"))
+
+    # Shadow fills use the just-closed signal candle's close; no exchange order is sent.
+    signal_ts = int(row["timestamp"])
+    shadow_bar = d.copy()
+    shadow_bar.loc[shadow_bar.index[-1], "ts"] = signal_ts
+    for variant, side in candidates:
+        reason = "策略实验室-" + variant[-1]
+        if shadow_exists(st, sym, tf, side=side, reason=reason):
+            continue
+        sl = close - 1.5*atr_now if side == "LONG" else close + 1.5*atr_now
+        tp = close + 2.5*atr_now if side == "LONG" else close - 2.5*atr_now
+        rec_shadow(st, sym, tf, side, variant, close, sl, tp, [reason], shadow_bar, 0)
+
 def send_signal(st, s):
     if not valid_trade_levels(s.get("dir"), s.get("entry"), s.get("sl"), s.get("tp")):
         log(f"[INVALID_SIGNAL] blocked {s.get('sym')} {s.get('tf')} {s.get('dir')} entry={s.get('entry')} sl={s.get('sl')} tp={s.get('tp')}")
@@ -831,7 +919,15 @@ def scan():
             if stop: break
             try:
                 dd = candles(sym, bar, n)
-                
+                if dd is None:
+                    continue
+
+                # 影子单三：策略实验室 A/B/C；独立于正式信号，直接使用同一批 Binance K线。
+                try:
+                    strategy_lab_shadow(st, sym, tf, dd)
+                except Exception as lab_error:
+                    log(f"[LAB_SHADOW] {sym} {tf} {type(lab_error).__name__} {lab_error}")
+
                 # 信号只算一次
                 s = signal(dd, tf, sym, st, sl_type="2k")
                 if not s:
