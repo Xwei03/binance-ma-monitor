@@ -2,8 +2,10 @@ name: Strategy Lab - Binance Real Market Tests
 
 on:
   schedule:
-    # Run five minutes after each completed 15m candle.
-    # Separate entries preserve each target candle when a run is delayed.
+    # Each 15m run is paired only with the higher timeframe due in that slot:
+    # :05 = 15m + 1h; :20 = 15m (+ 4h on 4h closes);
+    # :35 = 15m (+ 1d once daily); :50 = 15m only.
+    # Each entry preserves its exact 15m target candle when a run is delayed.
     - cron: '5 * * * *'  # target :00 close
     - cron: '20 * * * *' # target :15 close
     - cron: '35 * * * *' # target :30 close
@@ -114,12 +116,12 @@ jobs:
               # Each job starts at close + 5m and requests that exact closed candle.
               # A delayed start retains the scheduled candle timestamp.
           tf = ["15m"]
-          if close.minute == 0:
+          if schedule == "5 * * * *":
               tf.append("1h")
-              if close.hour % 4 == 0:
-                  tf.append("4h")
-              if close.hour == 0:
-                  tf.append("1d")
+          elif schedule == "20 * * * *" and close.hour % 4 == 0:
+              tf.append("4h")
+          elif schedule == "35 * * * *" and close.hour == 0:
+              tf.append("1d")
           print(f"target_close_ms={int(close.timestamp() * 1000)}")
           print(f"timeframes={','.join(tf)}")
           print(f"target_close_utc={close.isoformat()}")
