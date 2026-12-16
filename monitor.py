@@ -427,8 +427,19 @@ def clean(st):
     for item in reviews:
         sig_ts = int(item.get("signal_ts", 0) or 0)
         if sig_ts:
-            item["pre"] = [x for x in item.get("pre", []) if int(x.get("ts", 0)) <= sig_ts][-100:]
-            item["post"] = [x for x in item.get("post", []) if int(x.get("ts", 0)) > sig_ts][-200:]
+            # Migrate legacy rows that were incorrectly stored in pre after the signal.
+            pre_rows = item.get("pre", []) or []
+            post_rows = item.get("post", []) or []
+            moved_to_post = [x for x in pre_rows if int(x.get("ts", 0)) > sig_ts]
+            item["pre"] = [x for x in pre_rows if int(x.get("ts", 0)) <= sig_ts][-100:]
+
+            # Merge migrated rows with post, de-duplicate by candle timestamp, and sort.
+            post_by_ts = {}
+            for row in post_rows + moved_to_post:
+                row_ts = int(row.get("ts", 0))
+                if row_ts > sig_ts:
+                    post_by_ts[row_ts] = row
+            item["post"] = [post_by_ts[row_ts] for row_ts in sorted(post_by_ts)[-200:]]
     st["kline_review"] = [r for r in reviews if r.get("status") == "ACTIVE" or r.get("closed_at", r.get("created_at", 0)) >= kr_cut][-300:]
 
 def daily_report(st):
