@@ -280,10 +280,7 @@ def review_pack(d):
     return rows
 
 def review_id(s, is_shadow=False):
-    parts = [s["sym"], s["tf"], s["dir"], s["type"], str(int(s.get("sent_ts") or s.get("anchor") or 0)), "shadow" if is_shadow else "live"]
-    if is_shadow:
-        parts.append(",".join(sorted(s.get("reasons", []))))
-    return "|".join(parts)
+    return "|".join([s["sym"], s["tf"], s["dir"], s["type"], str(int(s.get("sent_ts") or s.get("anchor") or 0)), "shadow" if is_shadow else "live"])
 
 def review_start(st, s, d, is_shadow=False, reasons=None):
     if d is None or len(d) == 0: return
@@ -350,8 +347,6 @@ def shadow_exists(st, sym, tf, side=None, reason=None):
     for x in st.get("shadow", []):
         if x.get("sym") != sym or x.get("tf") != tf:
             continue
-        if x.get("filter_version") != 2:
-            continue
         if side and x.get("dir") != side:
             continue
         if reason and reason not in x.get("reasons", []):
@@ -381,12 +376,12 @@ def rec(st, s, r, mfe=None, mfe_pct=None, mae=None, mae_pct=None):
 def rec_shadow(st, sym, tf, side, typ, p, sl, tp, reasons, d, score):
     if len(st.get("shadow", [])) >= MAX_SHADOW: return
     if not valid_trade_levels(side, p, sl, tp): return
-    key = f"v2|{sym}|{tf}|{side}|{typ}|{','.join(sorted(reasons))}"
+    key = f"{sym}|{tf}|{side}|{typ}|{','.join(sorted(reasons))}"
     cool = st.setdefault("shadow_cool", {})
     if key in cool and bars_since(d, int(cool[key])) < 12: return
     if abs(p - sl) < 1e-12 or abs(p - tp) < 1e-12: return
     a_now = atr(d).iloc[-1]
-    shadow = {"sym": sym, "tf": tf, "dir": side, "type": typ, "reasons": list(reasons), "entry": float(p), "sl": float(sl), "tp": float(tp), "orig_sl": float(sl), "score": int(score), "filter_version": 2, "ts": int(time.time()), "sent_ts": int(d.ts.iloc[-1]), "a": float(a_now) if not pd.isna(a_now) else 0.0}
+    shadow = {"sym": sym, "tf": tf, "dir": side, "type": typ, "reasons": list(reasons), "entry": float(p), "sl": float(sl), "tp": float(tp), "orig_sl": float(sl), "score": int(score), "ts": int(time.time()), "sent_ts": int(d.ts.iloc[-1]), "a": float(a_now) if not pd.isna(a_now) else 0.0}
     st.setdefault("shadow", []).append(shadow)
     review_start(st, shadow, d, True, reasons)
     cool[key] = int(d.ts.iloc[-1])
@@ -808,17 +803,19 @@ def scan():
                         s["sent_ts"] = int(dd.ts.iloc[-1])
                         hits.append(s)
 
-                # 2. 影子系统A：拦截逆着明确BTC方向的信号；BTC中性时不拦截
-                if btc_dir in ("LONG", "SHORT") and s["dir"] != btc_dir:
-                    reason = "大盘逆势拦截版v2"
-                    if not shadow_exists(st, sym, tf, side=s["dir"], reason=reason):
-                        rec_shadow(st, sym, tf, s["dir"], s["type"], s["entry"], s["sl"], s["tp"], [reason], dd, s["score"])
+                # 2. 影子系统A：大盘方向过滤版（只记录与明确BTC方向相同的信号）
+                dir_match = False
+                if btc_dir == "LONG" and s["dir"] == "LONG": dir_match = True
+                if btc_dir == "SHORT" and s["dir"] == "SHORT": dir_match = True
 
-                # 3. 影子系统B：只在BTC处于低波动状态时拦截
-                if vol_status == "LOW":
-                    reason = "低波禁发版v2"
-                    if not shadow_exists(st, sym, tf, side=s["dir"], reason=reason):
-                        rec_shadow(st, sym, tf, s["dir"], s["type"], s["entry"], s["sl"], s["tp"], [reason], dd, s["score"])
+                if dir_match:
+                    if not shadow_exists(st, sym, tf, side=s["dir"], reason="大盘方向过滤版"):
+                        rec_shadow(st, sym, tf, s["dir"], s["type"], s["entry"], s["sl"], s["tp"], ["大盘方向过滤版"], dd, s["score"])
+
+                # 3. 影子系统B：低波禁发版（BTC处于LOW时不记录通过信号）
+                if vol_status != "LOW":
+                    if not shadow_exists(st, sym, tf, side=s["dir"], reason="低波禁发版"):
+                        rec_shadow(st, sym, tf, s["dir"], s["type"], s["entry"], s["sl"], s["tp"], ["低波禁发版"], dd, s["score"])
 
             except Exception as e: log(f"[SCAN] {sym} {tf} {type(e).__name__} {e}")
         
