@@ -1,6 +1,7 @@
 import os, time, json, random, math, requests, pandas as pd
 from datetime import datetime, timezone, timedelta
-BASE = "https://fapi.binance.com"
+BASES = ["https://fapi.binance.com"] + [f"https://fapi{i}.binance.com" for i in range(1, 5)]
+BASE = BASES[0]
 WEBHOOK = os.getenv("FEISHU_WEBHOOK", "")
 BJ_TZ = timezone(timedelta(hours=8))
 STATE = "bus_state.json"
@@ -55,39 +56,50 @@ def tf_run(tf):
     return datetime.now(timezone.utc).hour == 0 if tf == "1D" else True
 
 def throttle():
-    wait = last_req[0] + (0.3 + random.random() * 0.3) - time.time()
-    if wait > 0: time.sleep(wait)
-    last_req[0] = time.time()
-
-def get(path, p=None):
-    global stop
+    wait = last_req[0] + (0.3 + random.random() * 0.3) - tidef get(path, p=None):
+    global stop, BASE
     if stop: return
-    for i in range(5):
-        try:
-            throttle()
-            r = requests.get(BASE + path, params=p or {}, timeout=20, headers=hdr())
-            if r.status_code in (403, 451):
-                stop = True
-                log("[BINANCE_BLOCKED]", r.status_code, path)
-                return
-            if r.status_code == 418:
-                time.sleep(min(30 * (i + 1), 120))
-                continue
-            if r.status_code == 429 or r.status_code >= 500:
-                time.sleep(min(3 * 2**i, 30))
-                continue
-            r.raise_for_status()
-            data = r.json()
-            if isinstance(data, dict) and "code" in data and isinstance(data.get("code"), (int, float)) and data["code"] < 0:
-                log("[BINANCE_API_ERROR]", data.get("code"), data.get("msg", ""))
-                if data["code"] == -1003:
-                    time.sleep(min(5 * 2**i, 30))
+    for base in BASES:
+        blocked = False
+        for i in range(3):
+            try:
+                throttle()
+                r = requests.get(base + path, params=p or {}, timeout=20, headers=hdr())
+                if r.status_code in (403, 451):
+                    log("[BINANCE_HOST_BLOCKED]", r.status_code, base, path)
+                    blocked = True
+                    break
+                if r.status_code == 418:
+                    time.sleep(min(10 * (i + 1), 30))
                     continue
+                if r.status_code == 429 or r.status_code >= 500:
+                    time.sleep(min(2 * 2**i, 10))
+                    continue
+                r.raise_for_status()
+                data = r.json()
+                if isinstance(data, dict) and "code" in data and isinstance(data.get("code"), (int, float)) and data["code"] < 0:
+                    log("[BINANCE_API_ERROR]", data.get("code"), data.get("msg", ""))
+                    if data["code"] == -1003:
+                        time.sleep(min(3 * 2**i, 15))
+                        continue
+                    return
+                if BASE != base:
+                    log("[BINANCE_BASE_SWITCH]", BASE, "->", base)
+                BASE = base
+                return data
+            except requests.HTTPError as e:
+                log("[BINANCE_HTTP_ERROR]", base, path, str(e)[:160])
                 return
-            return data
-        except Exception as e:
-            log("[BINANCE_REQUEST_RETRY]", path, type(e).__name__, str(e)[:160])
-            time.sleep(min(2**i * 2, 20))
+            except Exception as e:
+                log("[BINANCE_REQUEST_RETRY]", base, path, type(e).__name__, str(e)[:160])
+                if i < 2:
+                    time.sleep(min(2**i, 4))
+        if blocked:
+            continue
+        # A transient failure on this host should not prevent trying the next host.
+        log("[BINANCE_HOST_UNAVAILABLE]", base, path)
+    stop = True
+    log("[BINANCE_ALL_HOSTS_BLOCKED]", path)
     return
 
 def to_binance_symbol(sym):
