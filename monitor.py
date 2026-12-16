@@ -1,9 +1,8 @@
 import os, time, json, random, math, requests, pandas as pd
 from datetime import datetime, timezone, timedelta
 
-BASE = "https://openapi.okx.com"
+BASE = "https://fapi.binance.com"
 WEBHOOK = os.getenv("FEISHU_WEBHOOK", "")
-PROXY = os.getenv("OKX_PROXY", "")
 BJ_TZ = timezone(timedelta(hours=8))
 STATE = "bus_state.json"
 
@@ -34,7 +33,9 @@ TYP = {
 }
 cache, btc_cache, stop, last_req = {}, {}, False, [0.0]
 
-def hdr(): return {"User-Agent": random.choice(UAS), "Accept": "application/json", "Referer": "https://www.okx.com/"}
+def hdr():
+    return {"User-Agent": random.choice(UAS), "Accept": "application/json"}
+
 def now_bj(): return datetime.now(BJ_TZ)
 def log(*args): print(*args)
 
@@ -59,52 +60,92 @@ def throttle():
     if wait > 0: time.sleep(wait)
     last_req[0] = time.time()
 
-def get(path, p):
+def get(path, p=None):
     global stop
     if stop: return
     for i in range(5):
         try:
             throttle()
-            kw = {"params": p, "timeout": 20, "headers": hdr()}
-            if PROXY: kw["proxies"] = {"http": PROXY, "https": PROXY}
-            r = requests.get(BASE + path, **kw)
-            if r.status_code in (403, 451): stop = True; return
-            if r.status_code == 418: time.sleep(60); continue
-            if r.status_code == 429 or r.status_code >= 500: time.sleep(min(3 * 2**i, 30)); continue
-            x = r.json()
-            if x.get("code") == "0": return x.get("data", [])
-            if x.get("code") == "50011": time.sleep(min(3 * 2**i, 30)); continue
-            return
-        except Exception: time.sleep(min(2**i * 2, 20))
+            r = requests.get(BASE + path, params=p or {}, timeout=20, headers=hdr())
+            if r.status_code in (403, 451):
+                stop = True
+                log("[BINANCE_BLOCKED]", r.status_code, path)
+                return
+            if r.status_code == 418:
+                time.sleep(min(30 * (i + 1), 120))
+                continue
+            if r.status_code == 429 or r.status_code >= 500:
+                time.sleep(min(3 * 2**i, 30))
+                continue
+            r.raise_for_status()
+            data = r.json()
+            if isinstance(data, dict) and "code" in data and isinstance(data.get("code"), (int, float)) and data["code"] < 0:
+                log("[BINANCE_API_ERROR]", data.get("code"), data.get("msg", ""))
+                if data["code"] == -1003:
+                    time.sleep(min(5 * 2**i, 30))
+                    continue
+                return
+            return data
+        except Exception as e:
+            log("[BINANCE_REQUEST_RETRY]", path, type(e).__name__, str(e)[:160])
+            time.sleep(min(2**i * 2, 20))
+    return
+
+def to_binance_symbol(sym):
+    return sym[:-10] + "USDT" if sym.endswith("-USDT-SWAP") else sym
+
+def from_binance_symbol(sym):
+    return sym[:-4] + "-USDT-SWAP" if sym.endswith("USDT") else sym
+
+def binance_interval(bar):
+    return {"1H": "1h", "4H": "4h", "1D": "1d", "15m": "15m", "5m": "5m", "1m": "1m"}.get(bar, bar)
 
 def coins():
-    a, b = get("/api/v5/public/instruments", {"instType": "SWAP"}), get("/api/v5/market/tickers", {"instType": "SWAP"})
-    if not a or not b: return []
-    live = {x["instId"] for x in a if x.get("settleCcy") == "USDT" and x.get("state") == "live" and x.get("instCategory") == "1"}
-    vol = {x["instId"]: float(x.get("volCcy24h", 0) or 0) * float(x.get("last", 0) or 0) for x in b}
+    info = get("/fapi/v1/exchangeInfo")
+    tickers = get("/fapi/v1/ticker/24hr")
+    if not isinstance(info, dict) or not isinstance(tickers, list):
+        log("[COINS] exchangeInfo/ticker unavailable")
+        return []
+    live = {
+        x["symbol"] for x in info.get("symbols", [])
+        if x.get("contractType") == "PERPETUAL"
+        and x.get("quoteAsset") == "USDT"
+        and x.get("marginAsset") == "USDT"
+        and x.get("status") == "TRADING"
+        and x.get("symbol", "").endswith("USDT")
+    }
+    vol = {}
+    for x in tickers:
+        try:
+            vol[x["symbol"]] = float(x.get("quoteVolume", 0) or 0)
+        except (TypeError, ValueError):
+            continue
     valid = [s for s in live if vol.get(s, 0) >= MIN_VOL]
-    return sorted(valid, key=lambda x: vol.get(x, 0), reverse=True)[:150]
+    log("[COINS] Binance USDⓈ-M USDT perpetual >= 10M USDT:", len(valid))
+    return [from_binance_symbol(s) for s in sorted(valid, key=lambda x: vol.get(x, 0), reverse=True)]
 
 def candles(sym, bar, n=300):
     k = (sym, bar, n)
     if k in cache and time.time() - cache[k][0] < 30: return cache[k][1]
-    x = get("/api/v5/market/candles", {"instId": sym, "bar": bar, "limit": str(n)})
-    if not x: return
+    x = get("/fapi/v1/klines", {"symbol": to_binance_symbol(sym), "interval": binance_interval(bar), "limit": min(int(n), 1500)})
+    if not isinstance(x, list) or not x: return
     try:
-        d = pd.DataFrame([[int(a[0]), float(a[1]), float(a[2]), float(a[3]), float(a[4]), float(a[5]), a[8]] for a in reversed(x)], columns=["ts","o","h","l","c","v","ok"])
-        d = d[d.ok == "1"].reset_index(drop=True)
+        rows = []
+        for a in reversed(x):
+            # Binance kline: quote asset volume (index 7) keeps volume ratios
+            # denominated in USDT, comparable across coins and candles.
+            qv = float(a[7]) if len(a) > 7 else float(a[5])
+            rows.append([int(a[0]), float(a[1]), float(a[2]), float(a[3]), float(a[4]), qv, int(a[6])])
+        d = pd.DataFrame(rows, columns=["ts","o","h","l","c","v","close_ts"])
+        now_ms = int(time.time() * 1000)
+        d = d[d.close_ts < now_ms].reset_index(drop=True)
         if len(d) < 12: return
-        
-        if bar == "4H":
-            if len(d) > 0 and (d.ts.iloc[-1] + 3600000 > int(time.time() * 1000)):
-                d = d.iloc[:-1].reset_index(drop=True)
-        else:
-            bar_ms = 86400000 if bar == "1D" else (3600000 if bar == "1H" else (15 if bar == "15m" else (5 if bar == "5m" else 1)) * 60000)
-            if len(d) > 0 and (d.ts.iloc[-1] + bar_ms > int(time.time() * 1000)): d = d.iloc[:-1].reset_index(drop=True)
-            
+        d = d.drop(columns=["close_ts"])
         cache[k] = (time.time(), d)
         return d
-    except Exception: return
+    except Exception as e:
+        log("[KLINES_PARSE_ERROR]", sym, bar, type(e).__name__, str(e)[:160])
+        return
 
 def ema(s, n): return s.ewm(span=n, adjust=False).mean()
 
@@ -331,7 +372,7 @@ def review_finish(st, s, result, is_shadow=False):
 
 def write_review_export(st):
     payload = {
-        "format": "okx_kline_review_v1",
+        "format": "binance_usdm_kline_review_v1",
         "updated_at": int(time.time()),
         "description": "Up to 100 closed candles at or before signal_ts in pre; only candles after signal_ts in post; OHLCV, EMA20/60/120 and ATR14.",
         "records": st.get("kline_review", [])
