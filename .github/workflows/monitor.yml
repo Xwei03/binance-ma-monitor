@@ -1,8 +1,8 @@
-name: Binance Monitor
+name: OKX Monitor
 on:
   workflow_dispatch:
 concurrency:
-  group: binance-monitor
+  group: okx-monitor
   cancel-in-progress: true
 permissions:
   contents: write
@@ -34,7 +34,7 @@ jobs:
     - name: Upload K-line review ZIP
       uses: actions/upload-artifact@v4
       with:
-        name: binance-kline-review-${{ github.run_id }}
+        name: okx-kline-review-${{ github.run_id }}
         path: kline_review_export.json
         if-no-files-found: warn
         retention-days: 30
@@ -43,4 +43,4 @@ jobs:
       run: |
         curl -X POST "${{ secrets.FEISHU_WEBHOOK }}" \
           -H "Content-Type: application/json" \
-          -d '{"msg_type":"text","content":{"text":"🚨 警报：Binance Monitor 运行失败，请查 Actions"}}'
+          -d '{"msg_type":"text","content":{"text":"🚨 警报：OKX Monitor 运行失败，请查 Actions"}}'
