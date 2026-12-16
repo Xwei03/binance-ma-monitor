@@ -1,19 +1,16 @@
-name: Strategy Lab - Binance Real Market Tests
+name: Strategy Lab - Historical Research (Manual Only)
 
 on:
-  schedule:
-    # One run at each UTC hour; 00:00 evaluates 1h and 1d together.
-    - cron: '0 * * * *'
   workflow_dispatch:
     inputs:
       slot:
-        description: "UTC整点运行；00:00 同时测试 1小时和1天"
+        description: "手动历史研究触发；实时影子单由正式扫描统一运行"
         required: true
         type: choice
         options:
           - "0"
 
-# Keep hourly and daily shadow runs in separate concurrency lanes.
+# Manual historical research only; live A/B/C shadow orders run inside monitor.py.
 concurrency:
   group: strategy-lab-${{ github.event.schedule || github.run_id }}
   cancel-in-progress: false
