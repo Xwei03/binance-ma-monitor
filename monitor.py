@@ -59,7 +59,7 @@ def throttle():
     wait = last_req[0] + (0.3 + random.random() * 0.3) - tidef get(path, p=None):
     global stop, BASE
     if stop: return
-    for base in BASES:
+    for base in [BASE] + [x for x in BASES if x != BASE]:
         blocked = False
         for i in range(3):
             try:
