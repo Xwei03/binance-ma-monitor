@@ -4,12 +4,11 @@ on:
   workflow_dispatch:
     inputs:
       slot:
-        description: "Original UTC Strategy Lab slot"
+        description: "UTC整点补跑；00:00 同时补跑1小时和1天"
         required: true
         type: choice
         options:
-          - "5"
-          - "35"
+          - "0"
 
 concurrency:
   group: strategy-lab-fallback-${{ inputs.slot }}
@@ -41,15 +40,11 @@ jobs:
           token = os.environ["GH_TOKEN"]
           slot = int(os.environ["SLOT"])
           now = dt.datetime.now(dt.timezone.utc).replace(second=0, microsecond=0)
-          elapsed = (now.minute - slot) % 60
-          if elapsed > 15:
-              raise SystemExit(
-                  f"Fallback for :{slot:02d} arrived {elapsed} minutes late; refusing stale dispatch."
-              )
-          hour = now.replace(minute=0)
-          if now.minute < slot:
-              hour -= dt.timedelta(hours=1)
-          scheduled_at = hour.replace(minute=slot)
+          if slot != 0:
+              raise SystemExit("Fallback slot must be UTC :00.")
+          if now.minute > 15:
+              raise SystemExit(f"Fallback arrived {now.minute} minutes after UTC :00; refusing stale dispatch.")
+          scheduled_at = now.replace(minute=0)
           window_start = scheduled_at - dt.timedelta(minutes=1)
 
           base = f"https://api.github.com/repos/{repo}"
@@ -88,11 +83,11 @@ jobs:
               with open(os.environ["GITHUB_OUTPUT"], "a") as out:
                   out.write("dispatch=false\n")
           else:
-              print(f"No run found for slot :{slot:02d}; dispatching the matching Strategy Lab slot.")
+              print("No run found for UTC :00; dispatching the matching Strategy Lab run.")
               status, _ = request(
                   base + "/actions/workflows/455414385/dispatches",
                   method="POST",
-                  payload={"ref": "main", "inputs": {"slot": str(slot)}},
+                  payload={"ref": "main", "inputs": {"slot": "0"}},
               )
               if status not in (201, 204):
                   raise SystemExit(f"Unexpected dispatch response: HTTP {status}")
