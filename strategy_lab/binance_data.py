@@ -35,6 +35,21 @@ LIVE = Path("strategy_lab/live")
 DAILY_ARCHIVES = Path("strategy_lab/daily_archive")
 OUT = Path("strategy_lab/results")
 
+
+def is_crypto_usdt_perpetual(row):
+    """Accept only active crypto USD-M USDT perpetual contracts."""
+    if not isinstance(row, dict):
+        return False
+    symbol = row.get("symbol")
+    return (
+        row.get("status") == "TRADING"
+        and row.get("quoteAsset") == "USDT"
+        and row.get("contractType") == "PERPETUAL"
+        and isinstance(symbol, str)
+        and symbol.endswith("USDT")
+        and "_" not in symbol
+    )
+
 def utc_now():
     return datetime.now(timezone.utc)
 
@@ -186,9 +201,7 @@ def discover():
         rows = info.get("symbols", [])
         symbols = sorted({
             row["symbol"] for row in rows
-            if row.get("status") == "TRADING"
-            and row.get("quoteAsset") == "USDT"
-            and row.get("contractType") == "PERPETUAL"
+            if is_crypto_usdt_perpetual(row)
         })
         if not symbols:
             raise RuntimeError("Binance exchangeInfo returned no active crypto USDT PERPETUAL contracts.")
