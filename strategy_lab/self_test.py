@@ -4,9 +4,20 @@ import numpy as np
 import pandas as pd
 
 from run_tests import aggregate, enrich
+from binance_data import is_crypto_usdt_perpetual
+
+
+def test_crypto_only_universe_filter():
+    base = {"symbol": "BTCUSDT", "status": "TRADING", "quoteAsset": "USDT", "contractType": "PERPETUAL"}
+    assert is_crypto_usdt_perpetual(base)
+    assert not is_crypto_usdt_perpetual({**base, "symbol": "AAPLUSDT", "contractType": "TRADIFI_PERPETUAL"})
+    assert not is_crypto_usdt_perpetual({**base, "quoteAsset": "USDC"})
+    assert not is_crypto_usdt_perpetual({**base, "status": "BREAK"})
+    assert not is_crypto_usdt_perpetual(None)
 
 
 def main():
+    test_crypto_only_universe_filter()
     ts = pd.date_range("2026-01-01T00:00:00Z", periods=9, freq="15min")
     close = np.arange(100.0, 109.0)
     base = pd.DataFrame({
