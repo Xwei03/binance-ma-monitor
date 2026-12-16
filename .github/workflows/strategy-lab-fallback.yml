@@ -1,0 +1,106 @@
+name: Strategy Lab - Scheduled Run Fallback
+
+on:
+  workflow_dispatch:
+    inputs:
+      slot:
+        description: "Original UTC Strategy Lab slot"
+        required: true
+        type: choice
+        options:
+          - "5"
+          - "20"
+          - "35"
+          - "50"
+
+concurrency:
+  group: strategy-lab-fallback-${{ inputs.slot }}
+  cancel-in-progress: false
+
+permissions:
+  actions: write
+  contents: read
+
+jobs:
+  dispatch-if-missing:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - name: Check whether GitHub's native schedule already started
+        id: guard
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GH_REPOSITORY: ${{ github.repository }}
+          SLOT: ${{ inputs.slot }}
+        run: |
+          python - <<'PY'
+          import datetime as dt
+          import json
+          import os
+          import urllib.request
+
+          repo = os.environ["GH_REPOSITORY"]
+          token = os.environ["GH_TOKEN"]
+          slot = int(os.environ["SLOT"])
+          now = dt.datetime.now(dt.timezone.utc).replace(second=0, microsecond=0)
+          elapsed = (now.minute - slot) % 60
+          if elapsed > 15:
+              raise SystemExit(
+                  f"Fallback for :{slot:02d} arrived {elapsed} minutes late; refusing stale dispatch."
+              )
+          hour = now.replace(minute=0)
+          if now.minute < slot:
+              hour -= dt.timedelta(hours=1)
+          scheduled_at = hour.replace(minute=slot)
+          window_start = scheduled_at - dt.timedelta(minutes=1)
+
+          base = f"https://api.github.com/repos/{repo}"
+          headers = {
+              "Authorization": f"Bearer {token}",
+              "Accept": "application/vnd.github+json",
+              "X-GitHub-Api-Version": "2022-11-28",
+              "User-Agent": "strategy-lab-fallback",
+          }
+
+          def request(url, method="GET", payload=None):
+              data = None if payload is None else json.dumps(payload).encode()
+              req = urllib.request.Request(url, data=data, headers=headers, method=method)
+              with urllib.request.urlopen(req, timeout=15) as response:
+                  body = response.read()
+                  return response.status, json.loads(body) if body else None
+
+          status, response = request(
+              base + "/actions/workflows/455414385/runs?per_page=100"
+          )
+          runs = response.get("workflow_runs", [])
+          already_started = []
+          for run in runs:
+              if run.get("event") not in {"schedule", "workflow_dispatch"}:
+                  continue
+              created = dt.datetime.fromisoformat(run["created_at"].replace("Z", "+00:00"))
+              if window_start <= created <= now:
+                  already_started.append({
+                      "id": run.get("id"),
+                      "event": run.get("event"),
+                      "created_at": run.get("created_at"),
+                  })
+
+          if already_started:
+              print("Native/manual Strategy Lab run already exists in this slot window:", already_started)
+              with open(os.environ["GITHUB_OUTPUT"], "a") as out:
+                  out.write("dispatch=false\n")
+          else:
+              print(f"No run found for slot :{slot:02d}; dispatching the matching Strategy Lab slot.")
+              status, _ = request(
+                  base + "/actions/workflows/455414385/dispatches",
+                  method="POST",
+                  payload={"ref": "main", "inputs": {"slot": str(slot)}},
+              )
+              if status not in (201, 204):
+                  raise SystemExit(f"Unexpected dispatch response: HTTP {status}")
+              with open(os.environ["GITHUB_OUTPUT"], "a") as out:
+                  out.write("dispatch=true\n")
+          PY
+
+      - name: Report fallback decision
+        run: echo "Fallback dispatch decision: ${{ steps.guard.outputs.dispatch }}"
