@@ -2,29 +2,20 @@ name: Strategy Lab - Binance Real Market Tests
 
 on:
   schedule:
-    # Keep each cron separate: github.event.schedule identifies the paired slot.
-    # Each 15m run is paired only with the higher timeframe due in that slot:
-    # :05 = 15m + 1h; :20 = 15m (+ 4h on 4h closes);
-    # :35 = 15m (+ 1d once daily); :50 = 15m only.
-    # Each entry preserves its exact 15m target candle when a run is delayed.
-    - cron: '5 * * * *'  # target :00 close
-    - cron: '20 * * * *' # target :15 close
-    - cron: '35 * * * *' # target :30 close
-    - cron: '50 * * * *' # target :45 close
+    # Shadow tests aligned with production: 1h hourly, 1d once daily.
+    - cron: '5 * * * *'
+    - cron: '35 0 * * *'
   workflow_dispatch:
     inputs:
       slot:
-        description: "Original UTC schedule slot (the fallback runs five minutes later)"
+        description: "UTC slot: hourly at :05 or daily at 00:35"
         required: true
         type: choice
         options:
           - "5"
-          - "20"
           - "35"
-          - "50"
 
-# Keep quarter-hour slots in separate concurrency lanes so one slot cannot
-# replace another slot's pending run. Each run has isolated workspace/cache writes.
+# Keep hourly and daily shadow runs in separate concurrency lanes.
 concurrency:
   group: strategy-lab-${{ github.event.schedule || github.run_id }}
   cancel-in-progress: false
@@ -113,8 +104,8 @@ jobs:
           slot = None
           if event_name == "workflow_dispatch":
               slot = os.environ.get("GITHUB_EVENT_INPUTS_SLOT", "")
-              if slot not in {"5", "20", "35", "50"}:
-                  raise SystemExit(f"Invalid dispatch slot {slot!r}; expected 5, 20, 35, or 50.")
+              if slot not in {"5", "35"}:
+                  raise SystemExit(f"Invalid dispatch slot {slot!r}; expected 5 (hourly) or 35 (daily).")
               slot_minute = int(slot)
               elapsed = (now.minute - slot_minute) % 60
               if elapsed > 15:
@@ -130,26 +121,19 @@ jobs:
               if schedule == "5 * * * *":
                   close = now.replace(minute=0)
                   slot = "5"
-              elif schedule == "20 * * * *":
-                  close = now.replace(minute=15)
-                  slot = "20"
-              elif schedule == "35 * * * *":
+              elif schedule == "35 0 * * *":
                   close = now.replace(minute=30)
                   slot = "35"
-              elif schedule == "50 * * * *":
-                  close = now.replace(minute=45)
-                  slot = "50"
               else:
                   raise SystemExit(f"Unknown schedule entry {schedule!r}; refusing to guess a candle.")
           slot_minute = int(slot)
-          # Each job retains its assigned 15m target even if it starts a little late.
-          tf = ["15m"]
+          # The collector retains 15m source candles; only 1h/1d are tested.
           if slot_minute == 5:
-              tf.append("1h")
-          elif slot_minute == 20 and close.hour % 4 == 0:
-              tf.append("4h")
+              tf = ["1h"]
           elif slot_minute == 35 and close.hour == 0:
-              tf.append("1d")
+              tf = ["1d"]
+          else:
+              raise SystemExit(f"Invalid hourly/daily lab slot :{slot_minute:02d}.")
           print(f"target_close_ms={int(close.timestamp() * 1000)}")
           print(f"timeframes={','.join(tf)}")
           print(f"target_close_utc={close.isoformat()}")
