@@ -188,16 +188,20 @@ def discover():
             row["symbol"] for row in rows
             if row.get("status") == "TRADING"
             and row.get("quoteAsset") == "USDT"
-            and row.get("contractType") in ("PERPETUAL", "TRADIFI_PERPETUAL")
+            and row.get("contractType") == "PERPETUAL"
         })
         if not symbols:
-            raise RuntimeError("Binance exchangeInfo returned no active USDT perpetual contracts.")
-        symbol_source = "Binance USD-M /fapi/v1/exchangeInfo: TRADING + USDT + PERPETUAL/TRADIFI_PERPETUAL"
+            raise RuntimeError("Binance exchangeInfo returned no active crypto USDT PERPETUAL contracts.")
+        symbol_source = "Binance USD-M /fapi/v1/exchangeInfo: TRADING + USDT + PERPETUAL only (TRADIFI_PERPETUAL excluded)"
         raw_count = len(rows)
     except Exception as exc:
-        exchange_info_error = f"{type(exc).__name__}: {exc}"
-        symbols, raw_count = discover_symbols()
-        symbol_source = "Binance USD-M !markPrice@arr@1s WebSocket fallback (st=1, USDT suffix, no dated contracts)"
+        # Fail closed: without exchangeInfo we cannot reliably distinguish
+        # crypto PERPETUAL contracts from TRADIFI_PERPETUAL (stocks/commodities).
+        # Never fall back to the broad mark-price stream for the strategy universe.
+        raise RuntimeError(
+            "Cannot verify crypto-only USD-M PERPETUAL universe from exchangeInfo; "
+            "refusing an unclassified market universe. " + f"{type(exc).__name__}: {exc}"
+        ) from exc
 
     ticker_map = {}
     ticker_rest_error = None
