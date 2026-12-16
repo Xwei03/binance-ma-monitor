@@ -507,26 +507,26 @@ def daily_report(st):
     L.append(f"警报 统计时间：{now_bj().strftime('%Y-%m-%d %H:%M:%S')}")
 
     if sh or st.get("shadow"):
-        L.append(f"\n👻 影子单（防偏科测试组：只记录不偏科的单子）")
+        L.append(f"\n👻 影子单统计（大盘方向 / 低波 / 策略实验室）")
         groups = {}
         for r in sh:
             for reason in r.get("reasons", ["?"]): groups.setdefault(reason, []).append(r)
         for k, sb in sorted(groups.items()):
             w, l = sum(1 for r in sb if r["result"] == "WIN"), sum(1 for r in sb if r["result"] == "LOSS")
             ma = sum([r["mfe"] for r in sb if "mfe" in r]) / max(sum(1 for r in sb if "mfe" in r), 1)
-            L.append(f"  【被拦[{k}]：盈{w} 损{l} 胜率{(w/(w+l)*100) if (w+l) else 0:.0f}% MFE均{ma:.2f}%】")
+            L.append(f"  【影子组[{k}]：盈{w} 损{l} 胜率{(w/(w+l)*100) if (w+l) else 0:.0f}% MFE均{ma:.2f}%】")
             for r in sb:
                 t_open = datetime.fromtimestamp((r.get("alert_ts") or r.get("sig_ts"))/1000, BJ_TZ).strftime("%m-%d %H:%M") if (r.get("alert_ts") or r.get("sig_ts")) else ""
                 t_close = datetime.fromtimestamp(r["rec_ts"]/1000, BJ_TZ).strftime("%m-%d %H:%M") if r.get("rec_ts") else ""
                 mae = f" 险情{r.get('mae_pct',0):.0f}%" if "mae_pct" in r else ""
-                L.append(f"    {r['tf']}{TYP.get(r['type'],r['type'])} {r['sym'].replace('-USDT-SWAP','')} {DIR.get(r.get('dir',''),'?')} 分{r.get('score',0)} 入{r.get('entry',0):.8g} 损{r.get('orig_sl', r.get('sl',0)):.8g} 盈{r.get('tp',0):.8g} 被拦[{k}] MFE={r['mfe']}% 进度{r.get('mfe_pct',0):.0f}%{mae} 开:{t_open} {'超时:' if r['result']=='TIMEOUT' else '平:'}{t_close}")
+                L.append(f"    {r['tf']}{TYP.get(r['type'],r['type'])} {r['sym'].replace('-USDT-SWAP','')} {DIR.get(r.get('dir',''),'?')} 分{r.get('score',0)} 入{r.get('entry',0):.8g} 损{r.get('orig_sl', r.get('sl',0)):.8g} 盈{r.get('tp',0):.8g} 影子组[{k}] MFE={r['mfe']}% 进度{r.get('mfe_pct',0):.0f}%{mae} 开:{t_open} {'超时:' if r['result']=='TIMEOUT' else '平:'}{t_close}")
 
         sh_live = st.get("shadow", [])
         if sh_live:
             L.append(f"\n👻 影子在跟明细（{len(sh_live)}条）：")
             for s in sh_live:
                 t_open = datetime.fromtimestamp((s.get("alert_ts") or s.get("sent_ts"))/1000, BJ_TZ).strftime("%m-%d %H:%M") if (s.get("alert_ts") or s.get("sent_ts")) else ""
-                L.append(f"  {s['tf']}{TYP.get(s['type'],s['type'])} {s['sym'].replace('-USDT-SWAP','')} {DIR[s['dir']]} 分{s.get('score',0)} 入{s.get('entry',0):.8g} 损{s.get('orig_sl', s.get('sl',0)):.8g} 盈{s.get('tp',0):.8g} 被拦[{'+'.join(s.get('reasons',[]))}] 开:{t_open}")
+                L.append(f"  {s['tf']}{TYP.get(s['type'],s['type'])} {s['sym'].replace('-USDT-SWAP','')} {DIR[s['dir']]} 分{s.get('score',0)} 入{s.get('entry',0):.8g} 损{s.get('orig_sl', s.get('sl',0)):.8g} 盈{s.get('tp',0):.8g} 影子组[{'+'.join(s.get('reasons',[]))}] 开:{t_open}")
         L.append(f"  影子在跟：{len(sh_live)}/{MAX_SHADOW} 条")
 
     for title, sub_list, sort_key in [("🏆 止盈明细（{}条，按分数降序）：", [r for r in rs if r["result"]=="WIN" and "mfe" in r], lambda x:-x.get("score",0)), 
@@ -762,12 +762,14 @@ def strategy_lab_shadow(st, sym, tf, d):
 
     higher_labels = []
     higher_frames = {}
+    higher_complete = True
     if tf == "1H":
         higher_frames["4h"] = candles(sym, "4H", 100)
         higher_frames["1d"] = candles(sym, "1D", 300)
     for label, higher in higher_frames.items():
         if higher is None or len(higher) < 55:
-            return
+            higher_complete = False
+            continue
         h = higher.rename(columns={"ts":"timestamp","c":"close"}).copy()
         h[label+"_ema20"] = h.close.ewm(span=20, adjust=False).mean()
         h[label+"_ema50"] = h.close.ewm(span=50, adjust=False).mean()
@@ -784,8 +786,8 @@ def strategy_lab_shadow(st, sym, tf, d):
     required = ["atr","ema20","ema50","vol_ratio","bb_rank","prior_high","prior_low"]
     if any(pd.isna(row[k]) for k in required) or float(row["atr"]) <= 0:
         return
-    up = bool(row["ema20"] > row["ema50"])
-    dn = bool(row["ema20"] < row["ema50"])
+    up = bool(row["ema20"] > row["ema50"]) and higher_complete
+    dn = bool(row["ema20"] < row["ema50"]) and higher_complete
     for label in higher_labels:
         up = up and bool(row[label+"_ema20"] > row[label+"_ema50"])
         dn = dn and bool(row[label+"_ema20"] < row[label+"_ema50"])
