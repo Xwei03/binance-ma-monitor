@@ -29,7 +29,10 @@ TYP = {
     "BREAKOUT": "突破",
     "LAB_A": "实验室A基线突破",
     "LAB_B": "实验室B量能多周期",
-    "LAB_C": "实验室C挤压预警"
+    "LAB_C": "实验室C挤压预警",
+    "LAB_D": "实验室D回踩确认",
+    "LAB_E": "实验室E末端过滤",
+    "LAB_F": "实验室F盈利保护"
 }
 cache, btc_cache, stop, last_req = {}, {}, False, [0.0]
 
@@ -512,13 +515,19 @@ def daily_report(st):
     L.append(f"警报 统计时间：{now_bj().strftime('%Y-%m-%d %H:%M:%S')}")
     if sh or st.get("shadow"):
         L.append(f"\n👻 影子单统计（大盘方向 / 低波 / 策略实验室）")
+        open_sh = st.get("shadow", [])
+        long_sh = [x for x in open_sh if x.get("dir") == "LONG"]
+        short_sh = [x for x in open_sh if x.get("dir") == "SHORT"]
+        long_symbols = len({x.get("sym") for x in long_sh})
+        short_symbols = len({x.get("sym") for x in short_sh})
+        L.append(f"  同向集中（在追笔数/币种数）：多{len(long_sh)}/{long_symbols} 空{len(short_sh)}/{short_symbols}")
         groups = {}
         for r in sh:
             for reason in r.get("reasons", ["?"]): groups.setdefault(reason, []).append(r)
         for k, sb in sorted(groups.items()):
-            w, l = sum(1 for r in sb if r["result"] == "WIN"), sum(1 for r in sb if r["result"] == "LOSS")
+            w, l, be = (sum(1 for r in sb if r["result"] == x) for x in ("WIN", "LOSS", "BE"))
             ma = sum([r["mfe"] for r in sb if "mfe" in r]) / max(sum(1 for r in sb if "mfe" in r), 1)
-            L.append(f"  【影子组[{k}]：盈{w} 损{l} 胜率{(w/(w+l)*100) if (w+l) else 0:.0f}% MFE均{ma:.2f}%】")
+            L.append(f"  【影子组[{k}]：盈{w} 损{l} 保本{be} 胜率{(w/(w+l+be)*100) if (w+l+be) else 0:.0f}% MFE均{ma:.2f}%】")
             for r in sb:
                 t_open = datetime.fromtimestamp((r.get("alert_ts") or r.get("sig_ts"))/1000, BJ_TZ).strftime("%m-%d %H:%M") if (r.get("alert_ts") or r.get("sig_ts")) else ""
                 t_close = datetime.fromtimestamp(r["rec_ts"]/1000, BJ_TZ).strftime("%m-%d %H:%M") if r.get("rec_ts") else ""
@@ -783,12 +792,43 @@ def strategy_lab_shadow(st, sym, tf, d):
         candidates.append(("LAB_C","LONG"))
     if float(row["bb_rank"]) <= .20 and bool(row["near_low"]) and dn:
         candidates.append(("LAB_C","SHORT"))
+
+    # D: breakout followed by a controlled retest/reclaim.
+    retest_rows = base.iloc[-4:-1]
+    for _, prior in retest_rows.iterrows():
+        level = prior.get("prior_high")
+        if up and pd.notna(level) and float(prior["close"]) > float(level):
+            if float(row["low"]) <= float(level) + 0.25*atr_now and float(row["low"]) >= float(level) - 0.25*atr_now and close > float(level) and close > float(row["open"]):
+                candidates.append(("LAB_D", "LONG")); break
+    for _, prior in retest_rows.iterrows():
+        level = prior.get("prior_low")
+        if dn and pd.notna(level) and float(prior["close"]) < float(level):
+            if float(row["high"]) >= float(level) - 0.25*atr_now and float(row["high"]) <= float(level) + 0.25*atr_now and close < float(level) and close < float(row["open"]):
+                candidates.append(("LAB_D", "SHORT")); break
+
+    # E: keep baseline breakout as control, reject stretched/impulsive late entries.
+    last3 = base.iloc[-3:]
+    prev_close = float(base.close.iloc[-4])
+    rising3 = bool(last3.close.diff().dropna().gt(0).all())
+    falling3 = bool(last3.close.diff().dropna().lt(0).all())
+    body_atr = abs(float(row["close"]) - float(row["open"])) / atr_now
+    impulse = body_atr >= 1.5 and float(row["vol_ratio"]) >= 1.5
+    long_exhausted = (rising3 and close - prev_close >= 2.0*atr_now) or (close - float(row["ema20"]) >= 1.8*atr_now) or impulse
+    short_exhausted = (falling3 and prev_close - close >= 2.0*atr_now) or (float(row["ema20"]) - close >= 1.8*atr_now) or impulse
+    if close > float(row["prior_high"]) and not long_exhausted:
+        candidates.append(("LAB_E", "LONG"))
+    if close < float(row["prior_low"]) and not short_exhausted:
+        candidates.append(("LAB_E", "SHORT"))
+
+    # F: clone A baseline entries and test break-even/profit-locking exits.
+    candidates.extend(("LAB_F", side) for variant, side in list(candidates) if variant == "LAB_A")
+
     # Shadow fills use the just-closed signal candle's close; no exchange order is sent.
     signal_ts = int(row["timestamp"])
     shadow_bar = d.copy()
     shadow_bar.loc[shadow_bar.index[-1], "ts"] = signal_ts
     for variant, side in candidates:
-        reason = "策略实验室-" + variant[-1]
+        reason = {"LAB_A":"策略实验室-A基线", "LAB_B":"策略实验室-B量能", "LAB_C":"策略实验室-C挤压", "LAB_D":"策略实验室-D回踩确认", "LAB_E":"策略实验室-E末端过滤", "LAB_F":"策略实验室-F盈利保护"}.get(variant, "策略实验室-" + variant[-1])
         if shadow_exists(st, sym, tf, side=side, reason=reason):
             continue
         sl = close - 1.5*atr_now if side == "LONG" else close + 1.5*atr_now
@@ -811,6 +851,39 @@ def send_signal(st, s):
             review_start(st, s, review_data, False)
         return True
     return False
+
+def managed_shadow_exit(s, f):
+    """LAB_F: conservative bar-close BE/trailing management; changes apply next candle."""
+    entry = float(s.get("entry", 0) or 0)
+    orig_sl = float(s.get("orig_sl", s.get("sl", 0)) or 0)
+    risk = abs(entry - orig_sl)
+    side = s.get("dir")
+    if entry <= 0 or risk <= 0 or side not in ("LONG", "SHORT"):
+        return None
+    best = float(s.get("best_fav", entry) or entry)
+    sl, tp = float(s.get("sl", orig_sl)), float(s.get("tp", 0))
+    for _, r in f.iterrows():
+        hs = (r.l <= sl) if side == "LONG" else (r.h >= sl)
+        ht = (r.h >= tp) if side == "LONG" else (r.l <= tp)
+        if hs:
+            pnl = (sl - entry) if side == "LONG" else (entry - sl)
+            eps = max(entry * 1e-8, 1e-12)
+            return "WIN" if pnl > eps else "BE" if abs(pnl) <= eps else "LOSS"
+        if ht:
+            return "WIN"
+        fav = float(r.h if side == "LONG" else r.l)
+        best = max(best, fav) if side == "LONG" else min(best, fav)
+        move = (best - entry) if side == "LONG" else (entry - best)
+        new_sl = None
+        if move >= 1.5 * risk:
+            new_sl = entry + 0.5 * risk if side == "LONG" else entry - 0.5 * risk
+        elif move >= risk:
+            new_sl = entry
+        if new_sl is not None:
+            sl = max(sl, new_sl) if side == "LONG" else min(sl, new_sl)
+    s["sl"], s["best_fav"] = sl, best
+    return None
+
 
 def check_live(st, is_shadow=False):
     pool_key, keep = ("shadow" if is_shadow else "live"), []
@@ -838,15 +911,18 @@ def check_live(st, is_shadow=False):
         review_update(st, s, d, is_shadow)
         sl, tp, side, typ, ent, tp_v = s["sl"], s["tp"], s["dir"], s.get("type",""), s.get("entry",0) or 0, s.get("tp",0) or 0
         res_status = None
-        for _, r in f.iterrows():
-            hs, ht = (r.l <= sl) if side == "LONG" else (r.h >= sl), (r.h >= tp) if side == "LONG" else (r.l <= tp)
-            if hs and ht: res_status = {"LOSS":"LOSS", "WIN":"WIN"}.get(resolve(s["sym"], side, sl, tp, int(r.ts), int(r.ts) + (86400000 if tf=="1D" else 3600000), tf), "UNKNOWN"); break
-            elif hs: res_status = "LOSS"; break
-            elif ht: res_status = "WIN"; break
+        if is_shadow and typ == "LAB_F":
+            res_status = managed_shadow_exit(s, f)
+        else:
+            for _, r in f.iterrows():
+                hs, ht = (r.l <= sl) if side == "LONG" else (r.h >= sl), (r.h >= tp) if side == "LONG" else (r.l <= tp)
+                if hs and ht: res_status = {"LOSS":"LOSS", "WIN":"WIN"}.get(resolve(s["sym"], side, sl, tp, int(r.ts), int(r.ts) + (86400000 if tf=="1D" else 3600000), tf), "UNKNOWN"); break
+                elif hs: res_status = "LOSS"; break
+                elif ht: res_status = "WIN"; break
         if res_status == "UNKNOWN": keep.append(s); continue
         mfe = ((f.h.max() - ent) / ent) if (side == "LONG" and ent) else ((ent - f.l.min()) / ent) if ent else 0
         mfe_pct = ((f.h.max() - ent) if side=="LONG" else (ent - f.l.min())) / ((tp_v - ent) if side=="LONG" else (ent - tp_v)) if (ent and tp_v and tp_v!=ent) else 0
-        if res_status in ("LOSS", "WIN") or bars_since(d, int(s.get("sent_ts") or s.get("anchor") or d.ts.iloc[-1])) >= MAX_HOLD.get(tf, 100):
+        if res_status in ("LOSS", "WIN", "BE") or bars_since(d, int(s.get("sent_ts") or s.get("anchor") or d.ts.iloc[-1])) >= MAX_HOLD.get(tf, 100):
             if not is_shadow:
                 if res_status in ("LOSS", "WIN"): mark(st, s["sym"], tf, side, typ, d, "cool")
                 _risk = abs(ent - sl) if ent and sl else 0
@@ -858,7 +934,7 @@ def check_live(st, is_shadow=False):
                 _risk = abs(ent - s.get("orig_sl", s.get("sl", 0))) if ent else 0
                 _mae_p = (max(0.0, ent - f.l.min()) if side == "LONG" else max(0.0, f.h.max() - ent)) if _risk > 0 else 0
                 st.setdefault("results", []).append({
-                    "sym": s["sym"], "tf": tf, "dir": side, "type": typ, "result": res_status if res_status in ("LOSS", "WIN") else "TIMEOUT",
+                    "sym": s["sym"], "tf": tf, "dir": side, "type": typ, "result": res_status if res_status in ("LOSS", "WIN", "BE") else "TIMEOUT",
                     "ts": int(time.time()), "rec_ts": int(time.time()*1000), "score": s.get("score",0), "alert_ts": s.get("alert_ts"), "sig_ts": s.get("sent_ts"),
                     "entry": s.get("entry",0), "sl": s.get("sl",0), "orig_sl": s.get("orig_sl", s.get("sl",0)), "tp": tp, "mfe": round(mfe*100,2),
                     "mfe_pct": round(min(mfe_pct,1.0)*100,1), "mae": round((_mae_p / ent if ent else 0)*100,2), "mae_pct": round(min(_mae_p / _risk, 1.0)*100,1) if _risk>0 else 0,
