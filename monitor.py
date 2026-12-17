@@ -513,6 +513,11 @@ def daily_report(st):
     wa, la, lpa, ta = [sum(x)/len(x) if x else 0 for x in [allwm, alllm, alllmp, alltm]]
     L.append(f"警报 合计：止盈{tw} 保本{tbe} 止损{tl} 超时{tto}(不计胜率) 在追{len(lv)} 胜率{(tw/(tw+tl)*100) if (tw+tl) else 0:.0f}% MFE均 胜{wa:.2f}% 负{la:.2f}%({lpa:.0f}%) 超{ta:.2f}%")
     L.append(f"警报 统计时间：{now_bj().strftime('%Y-%m-%d %H:%M:%S')}")
+    live_long = [x for x in lv if x.get("dir") == "LONG"]
+    live_short = [x for x in lv if x.get("dir") == "SHORT"]
+    live_long_symbols = len({x.get("sym") for x in live_long})
+    live_short_symbols = len({x.get("sym") for x in live_short})
+    L.append(f"正式信号同向集中（在追笔数/币种数）：多{len(live_long)}/{live_long_symbols} 空{len(live_short)}/{live_short_symbols}")
     if sh or st.get("shadow"):
         L.append(f"\n👻 影子单统计（大盘方向 / 低波 / 策略实验室）")
         open_sh = st.get("shadow", [])
@@ -723,7 +728,7 @@ def signal(d, tf, sym, st, sl_type="2k"):
     return p or n
 
 def strategy_lab_shadow(st, sym, tf, d):
-    """Run A/B/C as the third shadow group using the same closed OKX candles."""
+    """Run isolated A-F shadow experiments on the same closed OKX candles."""
     if d is None or len(d) < 120:
         return
     duration = 3600000 if tf == "1H" else 86400000
@@ -974,7 +979,7 @@ def scan():
                 dd = candles(sym, bar, n)
                 if dd is None:
                     continue
-                # 影子单三：策略实验室 A/B/C；独立于正式信号，直接使用同一批 OKX K线。
+                # 影子单三：策略实验室 A-F；独立于正式信号，直接使用同一批 OKX K线。
                 try:
                     strategy_lab_shadow(st, sym, tf, dd)
                 except Exception as lab_error:
