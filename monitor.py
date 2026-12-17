@@ -812,9 +812,10 @@ def strategy_lab_shadow(st, sym, tf, d):
     rising3 = bool(last3.close.diff().dropna().gt(0).all())
     falling3 = bool(last3.close.diff().dropna().lt(0).all())
     body_atr = abs(float(row["close"]) - float(row["open"])) / atr_now
-    impulse = body_atr >= 1.5 and float(row["vol_ratio"]) >= 1.5
-    long_exhausted = (rising3 and close - prev_close >= 2.0*atr_now) or (close - float(row["ema20"]) >= 1.8*atr_now) or impulse
-    short_exhausted = (falling3 and prev_close - close >= 2.0*atr_now) or (float(row["ema20"]) - close >= 1.8*atr_now) or impulse
+    impulse_long = close > float(row["open"]) and body_atr >= 1.5 and float(row["vol_ratio"]) >= 1.5
+    impulse_short = close < float(row["open"]) and body_atr >= 1.5 and float(row["vol_ratio"]) >= 1.5
+    long_exhausted = (rising3 and close - prev_close >= 2.0*atr_now) or (close - float(row["ema20"]) >= 1.8*atr_now) or impulse_long
+    short_exhausted = (falling3 and prev_close - close >= 2.0*atr_now) or (float(row["ema20"]) - close >= 1.8*atr_now) or impulse_short
     if close > float(row["prior_high"]) and not long_exhausted:
         candidates.append(("LAB_E", "LONG"))
     if close < float(row["prior_low"]) and not short_exhausted:
@@ -828,7 +829,7 @@ def strategy_lab_shadow(st, sym, tf, d):
     shadow_bar = d.copy()
     shadow_bar.loc[shadow_bar.index[-1], "ts"] = signal_ts
     for variant, side in candidates:
-        reason = {"LAB_A":"策略实验室-A基线", "LAB_B":"策略实验室-B量能", "LAB_C":"策略实验室-C挤压", "LAB_D":"策略实验室-D回踩确认", "LAB_E":"策略实验室-E末端过滤", "LAB_F":"策略实验室-F盈利保护"}.get(variant, "策略实验室-" + variant[-1])
+        reason = {"LAB_D":"策略实验室-D回踩确认", "LAB_E":"策略实验室-E末端过滤", "LAB_F":"策略实验室-F盈利保护"}.get(variant, "策略实验室-" + variant[-1])
         if shadow_exists(st, sym, tf, side=side, reason=reason):
             continue
         sl = close - 1.5*atr_now if side == "LONG" else close + 1.5*atr_now
@@ -862,14 +863,18 @@ def managed_shadow_exit(s, f):
         return None
     best = float(s.get("best_fav", entry) or entry)
     sl, tp = float(s.get("sl", orig_sl)), float(s.get("tp", 0))
-    for _, r in f.iterrows():
+    last_managed_ts = int(s.get("managed_ts", s.get("sent_ts", 0)) or 0)
+    fresh = f[f.ts > last_managed_ts]
+    for _, r in fresh.iterrows():
         hs = (r.l <= sl) if side == "LONG" else (r.h >= sl)
         ht = (r.h >= tp) if side == "LONG" else (r.l <= tp)
         if hs:
+            s["sl"], s["best_fav"], s["managed_ts"] = sl, best, int(r.ts)
             pnl = (sl - entry) if side == "LONG" else (entry - sl)
             eps = max(entry * 1e-8, 1e-12)
             return "WIN" if pnl > eps else "BE" if abs(pnl) <= eps else "LOSS"
         if ht:
+            s["sl"], s["best_fav"], s["managed_ts"] = sl, best, int(r.ts)
             return "WIN"
         fav = float(r.h if side == "LONG" else r.l)
         best = max(best, fav) if side == "LONG" else min(best, fav)
@@ -881,7 +886,8 @@ def managed_shadow_exit(s, f):
             new_sl = entry
         if new_sl is not None:
             sl = max(sl, new_sl) if side == "LONG" else min(sl, new_sl)
-    s["sl"], s["best_fav"] = sl, best
+        last_managed_ts = int(r.ts)
+    s["sl"], s["best_fav"], s["managed_ts"] = sl, best, last_managed_ts
     return None
 
 
