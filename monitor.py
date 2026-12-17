@@ -869,12 +869,12 @@ def managed_shadow_exit(s, f):
         hs = (r.l <= sl) if side == "LONG" else (r.h >= sl)
         ht = (r.h >= tp) if side == "LONG" else (r.l <= tp)
         if hs:
-            s["sl"], s["best_fav"], s["managed_ts"] = sl, best, int(r.ts)
+            s["sl"], s["best_fav"], s["managed_ts"], s["managed_exit_ts"] = sl, best, int(r.ts), int(r.ts)
             pnl = (sl - entry) if side == "LONG" else (entry - sl)
             eps = max(entry * 1e-8, 1e-12)
             return "WIN" if pnl > eps else "BE" if abs(pnl) <= eps else "LOSS"
         if ht:
-            s["sl"], s["best_fav"], s["managed_ts"] = sl, best, int(r.ts)
+            s["sl"], s["best_fav"], s["managed_ts"], s["managed_exit_ts"] = sl, best, int(r.ts), int(r.ts)
             return "WIN"
         fav = float(r.h if side == "LONG" else r.l)
         best = max(best, fav) if side == "LONG" else min(best, fav)
@@ -919,6 +919,8 @@ def check_live(st, is_shadow=False):
         res_status = None
         if is_shadow and typ == "LAB_F":
             res_status = managed_shadow_exit(s, f)
+            if res_status is not None and s.get("managed_exit_ts"):
+                f = f[f.ts <= int(s["managed_exit_ts"])]
         else:
             for _, r in f.iterrows():
                 hs, ht = (r.l <= sl) if side == "LONG" else (r.h >= sl), (r.h >= tp) if side == "LONG" else (r.l <= tp)
@@ -946,7 +948,7 @@ def check_live(st, is_shadow=False):
                     "mfe_pct": round(min(mfe_pct,1.0)*100,1), "mae": round((_mae_p / ent if ent else 0)*100,2), "mae_pct": round(min(_mae_p / _risk, 1.0)*100,1) if _risk>0 else 0,
                     "shadow": True, "reasons": s.get("reasons", [])
                 })
-            review_finish(st, s, res_status if res_status in ("LOSS", "WIN") else "TIMEOUT", is_shadow)
+            review_finish(st, s, res_status if res_status in ("LOSS", "WIN", "BE") else "TIMEOUT", is_shadow)
             continue
         keep.append(s)
     st[pool_key] = keep[-MAX_LIVE:]
