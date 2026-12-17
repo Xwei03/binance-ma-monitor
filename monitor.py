@@ -108,7 +108,8 @@ def coins():
         return []
     live = {
         x.get("instId") for x in instruments
-        if x.get("settleCcy") == "USDT"
+        if x.get("instCategory") == "1"
+        and x.get("settleCcy") == "USDT"
         and x.get("state") == "live"
         and str(x.get("instId", "")).endswith("-USDT-SWAP")
     }
