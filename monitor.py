@@ -555,7 +555,7 @@ def daily_report(st):
                 t_str = datetime.fromtimestamp((r.get("alert_ts") or r.get("sig_ts"))/1000, BJ_TZ).strftime("%m-%d %H:%M") if (r.get("alert_ts") or r.get("sig_ts")) else ""
                 tail = f"扫损{datetime.fromtimestamp(r['rec_ts']/1000,BJ_TZ).strftime('%m-%d %H:%M')}" if r["result"]=="LOSS" and r.get("rec_ts") else (f"超时{datetime.fromtimestamp(r['rec_ts']/1000,BJ_TZ).strftime('%m-%d %H:%M')}" if r["result"]=="TIMEOUT" and r.get("rec_ts") else "")
                 mae_str = f" 险情{r.get('mae_pct',0):.0f}%" if "mae_pct" in r else ""
-                L.append(f"  {r['tf']}{TYP.get(r['type'],r['type'])} {r['sym'].replace('-USDT-SWAP','')} {DIR.get(r.get('dir',''),'?')} 分数{r.get('score',0)} 入场{r.get('entry',0):.8g} 止损{r.get('sl',0):.8g} 止盈{r.get('tp',0):.8g} MFE={r['mfe']}% 进度{r.get('mfe_pct',0):.0f}%{mae_str} 开仓{t_str} {tail}")
+                L.append(f"  {r['tf']}{TYP.get(r['type'],r['type'])} {r['sym'].replace('-USDT-SWAP','')} {DIR.get(r.get('dir',''),'?')} 分数{r.get('score',0)} 入场{r.get('entry',0):.8g} 止损{r.get('sl',0):.8g} 止盈{r.get('tp',0):.8g} MFE={r.get('mfe',0):.2f}% 进度{r.get('mfe_pct',0):.0f}%{mae_str} 开仓{t_str} {tail}")
     live_rows = []
     for s in lv:
         tf = s.get("tf")
@@ -903,7 +903,18 @@ def check_live(st, is_shadow=False):
         if tf not in TF: continue
         d = candles(s["sym"], TF[tf][0], 300)
         if d is None: keep.append(s); continue
-        if not valid_trade_levels(s.get("dir"), s.get("entry"), s.get("sl"), s.get("tp")):
+        side0 = s.get("dir")
+        entry0, sl0, tp0 = float(s.get("entry", 0) or 0), float(s.get("sl", 0) or 0), float(s.get("tp", 0) or 0)
+        if is_shadow and s.get("type") == "LAB_F":
+            # LAB_F may move its stop to breakeven or lock profit.
+            levels_ok = (
+                all(math.isfinite(v) and v > 0 for v in (entry0, sl0, tp0))
+                and ((side0 == "LONG" and entry0 <= sl0 < tp0)
+                     or (side0 == "SHORT" and tp0 < sl0 <= entry0))
+            )
+        else:
+            levels_ok = valid_trade_levels(side0, entry0, sl0, tp0)
+        if not levels_ok:
             log(f"[INVALID_TRACKED] closed as ERROR {s.get('sym')} {tf} {s.get('dir')}")
             if is_shadow:
                 st.setdefault("results", []).append({
