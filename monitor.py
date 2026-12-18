@@ -906,11 +906,16 @@ def check_live(st, is_shadow=False):
         side0 = s.get("dir")
         entry0, sl0, tp0 = float(s.get("entry", 0) or 0), float(s.get("sl", 0) or 0), float(s.get("tp", 0) or 0)
         if is_shadow and s.get("type") == "LAB_F":
-            # LAB_F may move its stop to breakeven or lock profit.
+            # LAB_F may keep its original protective stop, move to breakeven,
+            # or lock profit. Validate the managed stop against the ORIGINAL
+            # risk boundary, not against entry alone.
+            orig_sl0 = float(s.get("orig_sl", sl0) or 0)
             levels_ok = (
-                all(math.isfinite(v) and v > 0 for v in (entry0, sl0, tp0))
-                and ((side0 == "LONG" and entry0 <= sl0 < tp0)
-                     or (side0 == "SHORT" and tp0 < sl0 <= entry0))
+                all(math.isfinite(v) and v > 0 for v in (entry0, sl0, tp0, orig_sl0))
+                and (
+                    (side0 == "LONG" and orig_sl0 < entry0 and orig_sl0 <= sl0 < tp0)
+                    or (side0 == "SHORT" and tp0 < sl0 <= orig_sl0 and orig_sl0 > entry0)
+                )
             )
         else:
             levels_ok = valid_trade_levels(side0, entry0, sl0, tp0)
