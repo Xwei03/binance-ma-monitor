@@ -33,7 +33,8 @@ TYP = {
     "LAB_D": "实验室D回踩确认",
     "LAB_E": "实验室E末端过滤",
     "LAB_F": "实验室F盈利保护",
-    "LAB_G": "实验室G反转承接确认"
+    "LAB_G": "实验室G反转承接确认",
+    "LAB_H": "实验室H假突破收回确认"
 }
 cache, btc_cache, stop, last_req = {}, {}, False, [0.0]
 
@@ -850,12 +851,40 @@ def strategy_lab_shadow(st, sym, tf, d):
             g_confirmed.append(("LAB_G", side))
     candidates.extend(g_confirmed)
 
+    # H: false-breakout reclaim; only closed candles are used.
+    h_confirmed = []
+    for _, sweep in base.iloc[-5:-1].iterrows():
+        level_hi, level_lo = sweep.get("prior_high"), sweep.get("prior_low")
+        sweep_atr, sweep_vr = sweep.get("atr"), sweep.get("vol_ratio")
+        if pd.isna(sweep_atr) or float(sweep_atr) <= 0:
+            continue
+        upper_wick = float(sweep["high"]) - max(float(sweep["open"]), float(sweep["close"]))
+        lower_wick = min(float(sweep["open"]), float(sweep["close"])) - float(sweep["low"])
+        sweep_body = abs(float(sweep["close"]) - float(sweep["open"]))
+        vol_ok = pd.notna(sweep_vr) and float(sweep_vr) >= 1.20
+        now_vol_ok = float(row["vol_ratio"]) >= 1.20
+        if pd.notna(level_hi):
+            level = float(level_hi)
+            swept = float(sweep["high"]) > level + 0.10*float(sweep_atr)
+            rejected = upper_wick >= max(0.20*float(sweep_atr), 0.50*sweep_body) or float(sweep["close"]) > level
+            if swept and rejected and close < level and close < float(row["open"]) and (vol_ok or now_vol_ok):
+                h_confirmed.append(("LAB_H", "SHORT"))
+                break
+        if pd.notna(level_lo):
+            level = float(level_lo)
+            swept = float(sweep["low"]) < level - 0.10*float(sweep_atr)
+            rejected = lower_wick >= max(0.20*float(sweep_atr), 0.50*sweep_body) or float(sweep["close"]) < level
+            if swept and rejected and close > level and close > float(row["open"]) and (vol_ok or now_vol_ok):
+                h_confirmed.append(("LAB_H", "LONG"))
+                break
+    candidates.extend(h_confirmed)
+
     # Shadow fills use the just-closed signal candle's close; no exchange order is sent.
     signal_ts = int(row["timestamp"])
     shadow_bar = d.copy()
     shadow_bar.loc[shadow_bar.index[-1], "ts"] = signal_ts
     for variant, side in candidates:
-        reason = {"LAB_D":"策略实验室-D回踩确认", "LAB_E":"策略实验室-E末端过滤", "LAB_F":"策略实验室-F盈利保护", "LAB_G":"策略实验室-G反转承接确认"}.get(variant, "策略实验室-" + variant[-1])
+        reason = {"LAB_D":"策略实验室-D回踩确认", "LAB_E":"策略实验室-E末端过滤", "LAB_F":"策略实验室-F盈利保护", "LAB_G":"策略实验室-G反转承接确认", "LAB_H":"策略实验室-H假突破收回确认"}.get(variant, "策略实验室-" + variant[-1])
         if shadow_exists(st, sym, tf, side=side, reason=reason):
             continue
         sl = close - 1.5*atr_now if side == "LONG" else close + 1.5*atr_now
