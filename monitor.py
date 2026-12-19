@@ -32,7 +32,8 @@ TYP = {
     "LAB_C": "实验室C挤压预警",
     "LAB_D": "实验室D回踩确认",
     "LAB_E": "实验室E末端过滤",
-    "LAB_F": "实验室F盈利保护"
+    "LAB_F": "实验室F盈利保护",
+    "LAB_G": "实验室G反转承接确认"
 }
 cache, btc_cache, stop, last_req = {}, {}, False, [0.0]
 
@@ -829,12 +830,32 @@ def strategy_lab_shadow(st, sym, tf, d):
     # F: clone A baseline entries and test break-even/profit-locking exits.
     candidates.extend(("LAB_F", side) for variant, side in list(candidates) if variant == "LAB_A")
 
+    # G: paired A-breakout filter. Require directional candle acceptance and
+    # at least one independent confirmation (volume expansion or EMA20 support).
+    # All inputs are from the just-closed candle; no future bars or fabricated CVD.
+    g_confirmed = []
+    for variant, side in list(candidates):
+        if variant != "LAB_A":
+            continue
+        directional_body = (
+            close > float(row["open"]) if side == "LONG"
+            else close < float(row["open"])
+        )
+        ema_support = (
+            close > float(row["ema20"]) if side == "LONG"
+            else close < float(row["ema20"])
+        )
+        volume_confirm = float(row["vol_ratio"]) >= 1.20
+        if directional_body and (ema_support or volume_confirm):
+            g_confirmed.append(("LAB_G", side))
+    candidates.extend(g_confirmed)
+
     # Shadow fills use the just-closed signal candle's close; no exchange order is sent.
     signal_ts = int(row["timestamp"])
     shadow_bar = d.copy()
     shadow_bar.loc[shadow_bar.index[-1], "ts"] = signal_ts
     for variant, side in candidates:
-        reason = {"LAB_D":"策略实验室-D回踩确认", "LAB_E":"策略实验室-E末端过滤", "LAB_F":"策略实验室-F盈利保护"}.get(variant, "策略实验室-" + variant[-1])
+        reason = {"LAB_D":"策略实验室-D回踩确认", "LAB_E":"策略实验室-E末端过滤", "LAB_F":"策略实验室-F盈利保护", "LAB_G":"策略实验室-G反转承接确认"}.get(variant, "策略实验室-" + variant[-1])
         if shadow_exists(st, sym, tf, side=side, reason=reason):
             continue
         sl = close - 1.5*atr_now if side == "LONG" else close + 1.5*atr_now
