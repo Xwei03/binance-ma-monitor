@@ -34,7 +34,9 @@ TYP = {
     "LAB_E": "实验室E末端过滤",
     "LAB_F": "实验室F盈利保护",
     "LAB_G": "实验室G反转承接确认",
-    "LAB_H": "实验室H假突破收回确认"
+    "LAB_H": "实验室H假突破收回确认",
+    "LAB_I": "实验室I突破末端过滤增强",
+    "LAB_J": "实验室J假突破趋势确认"
 }
 cache, btc_cache, stop, last_req = {}, {}, False, [0.0]
 
@@ -879,12 +881,61 @@ def strategy_lab_shadow(st, sym, tf, d):
                 break
     candidates.extend(h_confirmed)
 
+    # I: stricter paired filter for A breakouts; reject stretched or climactic candles.
+    i_confirmed = []
+    body_now = abs(close - float(row["open"]))
+    stretch = abs(close - float(row["ema20"])) / atr_now
+    climax = body_now >= 1.25*atr_now and float(row["vol_ratio"]) >= 1.50
+    for variant, side in list(candidates):
+        if variant != "LAB_A":
+            continue
+        aligned = (close > float(row["ema20"])) if side == "LONG" else (close < float(row["ema20"]))
+        if aligned and stretch <= 1.50 and not climax:
+            i_confirmed.append(("LAB_I", side))
+    candidates.extend(i_confirmed)
+
+    # J: H-style sweep/reclaim must be followed by a separate closed-candle
+    # continuation, with EMA20 slope and price aligned. Uses only rows through -1.
+    j_confirmed = []
+    reclaim = base.iloc[-2]
+    reclaim_atr = reclaim.get("atr")
+    if pd.notna(reclaim_atr) and float(reclaim_atr) > 0:
+        reclaim_close = float(reclaim["close"])
+        reclaim_open = float(reclaim["open"])
+        reclaim_high = float(reclaim["high"])
+        reclaim_low = float(reclaim["low"])
+        for _, sweep in base.iloc[-6:-2].iterrows():
+            level_hi, level_lo = sweep.get("prior_high"), sweep.get("prior_low")
+            sweep_atr, sweep_vr = sweep.get("atr"), sweep.get("vol_ratio")
+            if pd.isna(sweep_atr) or float(sweep_atr) <= 0:
+                continue
+            upper_wick = float(sweep["high"]) - max(float(sweep["open"]), float(sweep["close"]))
+            lower_wick = min(float(sweep["open"]), float(sweep["close"])) - float(sweep["low"])
+            sweep_body = abs(float(sweep["close"]) - float(sweep["open"]))
+            vol_ok = pd.notna(sweep_vr) and float(sweep_vr) >= 1.20
+            reclaim_vol_ok = pd.notna(reclaim.get("vol_ratio")) and float(reclaim["vol_ratio"]) >= 1.20
+            if pd.notna(level_hi):
+                level = float(level_hi)
+                swept = float(sweep["high"]) > level + 0.10*float(sweep_atr)
+                rejected = upper_wick >= max(0.20*float(sweep_atr), 0.50*sweep_body) or float(sweep["close"]) > level
+                trend_ok = close < float(row["ema20"]) and float(row["ema20"]) < float(base["ema20"].iloc[-3])
+                if swept and rejected and reclaim_close < level and reclaim_close < reclaim_open and (vol_ok or reclaim_vol_ok) and close < reclaim_low and trend_ok:
+                    j_confirmed.append(("LAB_J", "SHORT")); break
+            if pd.notna(level_lo):
+                level = float(level_lo)
+                swept = float(sweep["low"]) < level - 0.10*float(sweep_atr)
+                rejected = lower_wick >= max(0.20*float(sweep_atr), 0.50*sweep_body) or float(sweep["close"]) < level
+                trend_ok = close > float(row["ema20"]) and float(row["ema20"]) > float(base["ema20"].iloc[-3])
+                if swept and rejected and reclaim_close > level and reclaim_close > reclaim_open and (vol_ok or reclaim_vol_ok) and close > reclaim_high and trend_ok:
+                    j_confirmed.append(("LAB_J", "LONG")); break
+    candidates.extend(j_confirmed)
+
     # Shadow fills use the just-closed signal candle's close; no exchange order is sent.
     signal_ts = int(row["timestamp"])
     shadow_bar = d.copy()
     shadow_bar.loc[shadow_bar.index[-1], "ts"] = signal_ts
     for variant, side in candidates:
-        reason = {"LAB_D":"策略实验室-D回踩确认", "LAB_E":"策略实验室-E末端过滤", "LAB_F":"策略实验室-F盈利保护", "LAB_G":"策略实验室-G反转承接确认", "LAB_H":"策略实验室-H假突破收回确认"}.get(variant, "策略实验室-" + variant[-1])
+        reason = {"LAB_D":"策略实验室-D回踩确认", "LAB_E":"策略实验室-E末端过滤", "LAB_F":"策略实验室-F盈利保护", "LAB_G":"策略实验室-G反转承接确认", "LAB_H":"策略实验室-H假突破收回确认", "LAB_I":"策略实验室-I突破末端过滤增强", "LAB_J":"策略实验室-J假突破趋势确认"}.get(variant, "策略实验室-" + variant[-1])
         if shadow_exists(st, sym, tf, side=side, reason=reason):
             continue
         sl = close - 1.5*atr_now if side == "LONG" else close + 1.5*atr_now
