@@ -320,6 +320,29 @@ def review_pack(d):
         })
     return rows
 
+def trim_review_records(st):
+    # Keep formal/live reviews separately from shadow experiments so shadow
+    # traffic cannot evict the records needed for production post-mortems.
+    now = int(time.time())
+    cutoff = now - 30 * 86400
+    records = st.get("kline_review", [])
+    live_active = [x for x in records if x.get("category", "live") == "live" and x.get("status") == "ACTIVE"]
+    live_closed = [x for x in records if x.get("category", "live") == "live" and x.get("status") != "ACTIVE"
+                   and int(x.get("closed_at", x.get("created_at", 0)) or 0) >= cutoff]
+    shadow_active = [x for x in records if x.get("category") == "shadow" and x.get("status") == "ACTIVE"]
+    shadow_closed = [x for x in records if x.get("category") == "shadow" and x.get("status") != "ACTIVE"]
+    live_closed.sort(key=lambda x: int(x.get("closed_at", x.get("created_at", 0)) or 0))
+    shadow_closed.sort(key=lambda x: int(x.get("closed_at", x.get("created_at", 0)) or 0))
+    kept = live_active + live_closed[-600:] + shadow_active + shadow_closed[-300:]
+    seen, unique = set(), []
+    for item in kept:
+        rid = item.get("id")
+        if rid not in seen:
+            unique.append(item)
+            seen.add(rid)
+    st["kline_review"] = unique
+
+
 def review_id(s, is_shadow=False):
     return "|".join([s["sym"], s["tf"], s["dir"], s["type"], str(int(s.get("sent_ts") or s.get("anchor") or 0)), "shadow" if is_shadow else "live"])
 
@@ -341,7 +364,7 @@ def review_start(st, s, d, is_shadow=False, reasons=None):
         "rr": float(s.get("rr", 0) or 0), "status": "ACTIVE",
         "pre": pre_rows, "post": post_rows
     })
-    st["kline_review"] = records[-300:]
+    trim_review_records(st)
 
 def review_update(st, s, d, is_shadow=False):
     rid = review_id(s, is_shadow)
@@ -493,7 +516,8 @@ def clean(st):
                 if row_ts > sig_ts:
                     post_by_ts[row_ts] = row
             item["post"] = [post_by_ts[row_ts] for row_ts in sorted(post_by_ts)[-200:]]
-    st["kline_review"] = [r for r in reviews if r.get("status") == "ACTIVE" or r.get("closed_at", r.get("created_at", 0)) >= kr_cut][-300:]
+    st["kline_review"] = reviews
+    trim_review_records(st)
 
 def daily_report(st):
     n = datetime.now(timezone.utc); today = n.strftime("%Y-%m-%d")
