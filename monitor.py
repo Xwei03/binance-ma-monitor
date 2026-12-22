@@ -569,12 +569,7 @@ def daily_report(st):
                 mae = f" 险情{r.get('mae_pct',0):.0f}%" if "mae_pct" in r else ""
                 L.append(f"    {r['tf']}{TYP.get(r['type'],r['type'])} {r['sym'].replace('-USDT-SWAP','')} {DIR.get(r.get('dir',''),'?')} 分{r.get('score',0)} 入{r.get('entry',0):.8g} 损{r.get('orig_sl', r.get('sl',0)):.8g} 盈{r.get('tp',0):.8g} 影子组[{k}] MFE={r.get('mfe',0):.2f}% 进度{r.get('mfe_pct',0):.0f}%{mae} 开:{t_open} {'超时:' if r['result']=='TIMEOUT' else '平:'}{t_close}")
         sh_live = st.get("shadow", [])
-        if sh_live:
-            L.append(f"\n👻 影子在跟明细（{len(sh_live)}条）：")
-            for s in sh_live:
-                t_open = datetime.fromtimestamp((s.get("alert_ts") or s.get("sent_ts"))/1000, BJ_TZ).strftime("%m-%d %H:%M") if (s.get("alert_ts") or s.get("sent_ts")) else ""
-                L.append(f"  {s['tf']}{TYP.get(s['type'],s['type'])} {s['sym'].replace('-USDT-SWAP','')} {DIR[s['dir']]} 分{s.get('score',0)} 入{s.get('entry',0):.8g} 损{s.get('orig_sl', s.get('sl',0)):.8g} 盈{s.get('tp',0):.8g} 影子组[{'+'.join(s.get('reasons',[]))}] 开:{t_open}")
-        L.append(f"  影子在跟：{len(sh_live)}/{MAX_SHADOW} 条")
+        L.append(f"  影子在跟：{len(sh_live)}/{MAX_SHADOW} 条（明细不在日报展开）")
     for title, sub_list, sort_key in [("🏆 止盈明细（{}条，按分数降序）：", [r for r in rs if r["result"]=="WIN" and "mfe" in r], lambda x:-x.get("score",0)),
                                       ("⏰ 超时明细（{}条，按止盈进度降序）：", [r for r in rs if r["result"]=="TIMEOUT" and "mfe" in r], lambda x:-x.get("mfe_pct",0)),
                                       ("📋 止损明细（{}条，按止盈进度降序，止盈=100%）：", [r for r in rs if r["result"]=="LOSS" and "mfe" in r], lambda x:-x.get("mfe_pct",0))]:
@@ -586,23 +581,7 @@ def daily_report(st):
                 tail = f"扫损{datetime.fromtimestamp(r['rec_ts']/1000,BJ_TZ).strftime('%m-%d %H:%M')}" if r["result"]=="LOSS" and r.get("rec_ts") else (f"超时{datetime.fromtimestamp(r['rec_ts']/1000,BJ_TZ).strftime('%m-%d %H:%M')}" if r["result"]=="TIMEOUT" and r.get("rec_ts") else "")
                 mae_str = f" 险情{r.get('mae_pct',0):.0f}%" if "mae_pct" in r else ""
                 L.append(f"  {r['tf']}{TYP.get(r['type'],r['type'])} {r['sym'].replace('-USDT-SWAP','')} {DIR.get(r.get('dir',''),'?')} 分数{r.get('score',0)} 入场{r.get('entry',0):.8g} 止损{r.get('sl',0):.8g} 止盈{r.get('tp',0):.8g} MFE={r.get('mfe',0):.2f}% 进度{r.get('mfe_pct',0):.0f}%{mae_str} 开仓{t_str} {tail}")
-    live_rows = []
-    for s in lv:
-        tf = s.get("tf")
-        if tf not in TF: continue
-        d = candles(s["sym"], TF[tf][0], 300)
-        if d is None: continue
-        f = d[d.ts > int(s.get("sent_ts") or s.get("anchor") or d.ts.iloc[-1])]
-        if len(f) == 0: continue
-        ent, tp_v, side = s.get("entry", 0) or 0, s.get("tp", 0) or 0, s["dir"]
-        mfe_pct = (f.h.max()-ent if side=="LONG" else ent-f.l.min()) / (tp_v-ent if side=="LONG" else ent-tp_v) if (ent and tp_v and tp_v!=ent) else 0
-        live_rows.append((s, mfe_pct))
-    if live_rows:
-        live_rows.sort(key=lambda x: -x[1])
-        L.append(f"\n📋 在追明细（{len(live_rows)}条，按止盈进度降序）：")
-        for s, pct in live_rows:
-            t_str = datetime.fromtimestamp((s.get("alert_ts") or s.get("sent_ts"))/1000, BJ_TZ).strftime("%m-%d %H:%M") if (s.get("alert_ts") or s.get("sent_ts")) else ""
-            L.append(f"  {s['tf']}{TYP.get(s['type'],s['type'])} {s['sym'].replace('-USDT-SWAP','')} {DIR[s['dir']]} 分数{s.get('score',0)} 入场{s.get('entry',0):.8g} 止损{s.get('sl',0):.8g}{'(已通知保本)' if s.get('be_sent') else ''} 止盈{s.get('tp',0):.8g} 进度{pct*100:.0f}% 开仓{t_str}")
+    L.append(f"\n📋 正式在追：{len(lv)}条（明细不在日报展开，系统继续跟踪）")
     if post_long(L): st["last_report"] = today; log("DAILY_REPORT", tw, tl, te, tto, len(lv))
 
 def try_res(sym, bar, side, sl, tp, ts0, ts1):
