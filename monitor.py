@@ -36,7 +36,9 @@ TYP = {
     "LAB_G": "实验室G反转承接确认",
     "LAB_H": "实验室H假突破收回确认",
     "LAB_I": "实验室I突破末端过滤增强",
-    "LAB_J": "实验室J假突破趋势确认"
+    "LAB_J": "实验室J假突破趋势确认",
+    "LAB_K": "实验室K趋势突破位置量能过滤",
+    "LAB_L": "实验室L最大止损距离过滤"
 }
 cache, btc_cache, stop, last_req = {}, {}, False, [0.0]
 
@@ -1129,6 +1131,32 @@ def scan():
                 s = signal(dd, tf, sym, st, sl_type="2k")
                 if not s:
                     continue
+                # K/L are shadow-only tests derived from the actual formal signal.
+                # They never alter the production signal or Feishu message.
+                a_sig = atr(dd).iloc[-1]
+                if pd.notna(a_sig) and float(a_sig) > 0:
+                    a_sig = float(a_sig)
+                    ema20_sig = float(ema(dd.c, 20).iloc[-1])
+                    close_sig = float(dd.c.iloc[-1])
+                    vol_base = float(dd.v.iloc[-21:-1].mean()) if len(dd) >= 21 else 0.0
+                    vol_ratio_sig = float(dd.v.iloc[-1]) / vol_base if vol_base > 0 else 0.0
+                    stretch_sig = abs(close_sig - ema20_sig) / a_sig
+                    risk_atr_sig = abs(float(s["entry"]) - float(s["sl"])) / a_sig
+                    body_atr_sig = abs(float(dd.c.iloc[-1]) - float(dd.o.iloc[-1])) / a_sig
+                    # K: trend/breakout signal must not be extended and needs
+                    # at least ordinary volume; reject oversized impulse candles.
+                    if (s["type"] in ("TREND_R", "TREND_C", "BREAKOUT")
+                        and stretch_sig <= 1.50 and vol_ratio_sig >= 1.00
+                        and body_atr_sig <= 1.50
+                        and ((s["dir"] == "LONG" and close_sig >= ema20_sig)
+                             or (s["dir"] == "SHORT" and close_sig <= ema20_sig))):
+                        rec_shadow(st, sym, tf, s["dir"], "LAB_K", s["entry"], s["sl"], s["tp"],
+                                   ["策略实验室-K趋势突破位置量能过滤"], dd, s["score"])
+                    # L: isolate a maximum stop-distance rule. Signals needing
+                    # more than 3 ATR of risk are excluded from this shadow group.
+                    if risk_atr_sig <= 3.00:
+                        rec_shadow(st, sym, tf, s["dir"], "LAB_L", s["entry"], s["sl"], s["tp"],
+                                   ["策略实验室-L最大止损距离过滤"], dd, s["score"])
                 # 1. 实盘系统
                 if not (too_soon(st, s["sym"], tf, s["dir"], s["type"], dd, DEDUP_BARS) or any(lv.get("sym")==s["sym"] and lv.get("tf")==tf for lv in st.get("live", []))):
                     key = sdk(s["sym"], tf, s["dir"], s["type"])
