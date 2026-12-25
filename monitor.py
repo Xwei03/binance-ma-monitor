@@ -331,11 +331,15 @@ def trim_review_records(st):
     live_active = [x for x in records if x.get("category", "live") == "live" and x.get("status") == "ACTIVE"]
     live_closed = [x for x in records if x.get("category", "live") == "live" and x.get("status") != "ACTIVE"
                    and int(x.get("closed_at", x.get("created_at", 0)) or 0) >= cutoff]
+    live_lost = [x for x in records if x.get("category", "live") == "live" and x.get("status") == "TRACKING_LOST"
+                 and int(x.get("created_at", 0) or 0) >= cutoff]
     shadow_active = [x for x in records if x.get("category") == "shadow" and x.get("status") == "ACTIVE"]
-    shadow_closed = [x for x in records if x.get("category") == "shadow" and x.get("status") != "ACTIVE"]
+    shadow_lost = [x for x in records if x.get("category") == "shadow" and x.get("status") == "TRACKING_LOST"
+                   and int(x.get("created_at", 0) or 0) >= cutoff]
+    shadow_closed = [x for x in records if x.get("category") == "shadow" and x.get("status") not in ("ACTIVE", "TRACKING_LOST")]
     live_closed.sort(key=lambda x: int(x.get("closed_at", x.get("created_at", 0)) or 0))
     shadow_closed.sort(key=lambda x: int(x.get("closed_at", x.get("created_at", 0)) or 0))
-    kept = live_active + live_closed[-600:] + shadow_active + shadow_closed[-300:]
+    kept = live_active + live_closed[-600:] + live_lost + shadow_active + shadow_closed[-300:] + shadow_lost
     seen, unique = set(), []
     for item in kept:
         rid = item.get("id")
@@ -519,6 +523,14 @@ def clean(st):
                     post_by_ts[row_ts] = row
             item["post"] = [post_by_ts[row_ts] for row_ts in sorted(post_by_ts)[-200:]]
     st["kline_review"] = reviews
+    # Reviews can outlive their tracking entries if an active pool was truncated.
+    # Mark these as tracking-lost, not WIN/LOSS, and retain their K-line evidence.
+    active_ids = {review_id(x, False) for x in st.get("live", [])}
+    active_ids.update(review_id(x, True) for x in st.get("shadow", []))
+    for item in st.get("kline_review", []):
+        if item.get("status") == "ACTIVE" and item.get("id") not in active_ids:
+            item["status"] = "TRACKING_LOST"
+            item["tracking_lost_at"] = int(time.time())
     trim_review_records(st)
 
 def daily_report(st):
@@ -1078,7 +1090,10 @@ def check_live(st, is_shadow=False):
             review_finish(st, s, res_status if res_status in ("LOSS", "WIN", "BE") else "TIMEOUT", is_shadow)
             continue
         keep.append(s)
-    st[pool_key] = keep[-MAX_LIVE:]
+    # Formal and shadow pools have different capacities; never truncate
+    # 300 shadow entries to the 20-entry formal limit.
+    pool_limit = MAX_SHADOW if is_shadow else MAX_LIVE
+    st[pool_key] = keep[-pool_limit:]
 
 def scan():
     btc_cache.clear()
