@@ -797,7 +797,9 @@ def daily_report(st):
         L.append(f"  同向集中（在追笔数/币种数）：多{len(long_sh)}/{long_symbols} 空{len(short_sh)}/{short_symbols}")
         groups = {}
         for r in sh:
-            for reason in r.get("reasons", ["?"]): groups.setdefault(reason, []).append(r)
+            for reason in r.get("reasons", ["?"]):
+                group_key = f"{reason} / {TYP.get(r.get('source_type'), r.get('source_type'))}" if r.get("source_type") else reason
+                groups.setdefault(group_key, []).append(r)
         for k, sb in sorted(groups.items()):
             w, l, be = (sum(1 for r in sb if r["result"] == x) for x in ("WIN", "LOSS", "BE"))
             ma = sum([r["mfe"] for r in sb if "mfe" in r]) / max(sum(1 for r in sb if "mfe" in r), 1)
@@ -1307,7 +1309,8 @@ def check_live(st, is_shadow=False, pool_name=None):
                 st.setdefault("results", []).append({
                     "sym": s["sym"], "tf": tf, "dir": side, "type": typ, "result": res_status if res_status in ("LOSS", "WIN", "BE") else "TIMEOUT",
                     "ts": int(time.time()), "rec_ts": int(time.time()*1000), "score": s.get("score",0), "alert_ts": s.get("alert_ts"), "sig_ts": s.get("sent_ts"),
-                    "entry": s.get("entry",0), "sl": s.get("sl",0), "orig_sl": s.get("orig_sl", s.get("sl",0)), "tp": tp, "mfe": round(mfe*100,2),
+                    "entry": s.get("entry",0), "sl": s.get("sl",0), "orig_sl": s.get("orig_sl", s.get("sl",0)), "tp": tp, "tp2": s.get("tp2"), "source_type": s.get("source_type"), "mfe": round(mfe*100,2),
+                    "tp2_mfe_pct": round(max(0.0, ((f.h.max() - ent) if side == "LONG" else (ent - f.l.min())) / abs(float(s.get("tp2")) - ent) * 100), 1) if s.get("tp2") and ent else None,
                     "mfe_pct": round(min(mfe_pct,1.0)*100,1), "mae": round((_mae_p / ent if ent else 0)*100,2), "mae_pct": round(min(_mae_p / _risk, 1.0)*100,1) if _risk>0 else 0,
                     "shadow": True, "reasons": s.get("reasons", [])
                 })
