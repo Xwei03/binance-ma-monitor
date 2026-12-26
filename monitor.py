@@ -311,6 +311,50 @@ def save_state(st):
     with open(STATE + ".tmp", "w", encoding="utf8") as f: json.dump(st, f, ensure_ascii=False)
     os.replace(STATE + ".tmp", STATE)
 
+def archive_history(st):
+    """Append-only settlement archive; survives the short rolling results window."""
+    path = "history_ledger.json"
+    try:
+        with open(path, encoding="utf8") as f:
+            ledger = json.load(f)
+    except (OSError, ValueError):
+        ledger = {"version": 1, "settled": {}, "daily": {}}
+    ledger.setdefault("settled", {})
+    ledger.setdefault("daily", {})
+    for r in st.get("results", []):
+        sig_ts = r.get("sig_ts") or r.get("alert_ts") or r.get("rec_ts") or r.get("ts", 0)
+        reasons = ",".join(sorted(r.get("reasons", [])))
+        key = "|".join(map(str, [int(bool(r.get("shadow"))), r.get("sym", ""),
+            r.get("tf", ""), r.get("dir", ""), r.get("type", ""), sig_ts, reasons]))
+        ledger["settled"].setdefault(key, r)
+    with open(path + ".tmp", "w", encoding="utf8") as f:
+        json.dump(ledger, f, ensure_ascii=False, separators=(",", ":"))
+    os.replace(path + ".tmp", path)
+
+
+def archive_daily_snapshot(day, formal, shadows, live, shadow_live, sltp_live):
+    path = "history_ledger.json"
+    try:
+        with open(path, encoding="utf8") as f:
+            ledger = json.load(f)
+    except (OSError, ValueError):
+        ledger = {"version": 1, "settled": {}, "daily": {}}
+    daily = ledger.setdefault("daily", {})
+    if day not in daily:
+        count = lambda rows: {k: sum(1 for r in rows if r.get("result") == k)
+                              for k in ("WIN", "LOSS", "BE", "TIMEOUT", "ERROR")}
+        daily[day] = {
+            "snapshot_at": int(time.time()),
+            "formal_rolling_24h": count(formal),
+            "shadow_rolling_24h": count(shadows),
+            "formal_active": len(live),
+            "shadow_active": len(shadow_live),
+            "sltp_compare_active": len(sltp_live)
+        }
+    with open(path + ".tmp", "w", encoding="utf8") as f:
+        json.dump(ledger, f, ensure_ascii=False, separators=(",", ":"))
+    os.replace(path + ".tmp", path)
+
 
 def _num(v, digits=6):
     try:
@@ -816,7 +860,10 @@ def daily_report(st):
                 mae_str = f" 险情{r.get('mae_pct',0):.0f}%" if "mae_pct" in r else ""
                 L.append(f"  {r['tf']}{TYP.get(r['type'],r['type'])} {r['sym'].replace('-USDT-SWAP','')} {DIR.get(r.get('dir',''),'?')} 分数{r.get('score',0)} 入场{r.get('entry',0):.8g} 止损{r.get('sl',0):.8g} 止盈{r.get('tp',0):.8g} MFE={r.get('mfe',0):.2f}% 进度{r.get('mfe_pct',0):.0f}%{mae_str} 开仓{t_str} {tail}")
     L.append(f"\n📋 正式在追：{len(lv)}条（明细不在日报展开，系统继续跟踪）")
-    if post_long(L): st["last_report"] = today; log("DAILY_REPORT", tw, tl, te, tto, len(lv))
+    if post_long(L):
+        st["last_report"] = today
+        archive_daily_snapshot(today, rs, sh, lv, st.get("shadow", []), st.get("sltp_compare", []))
+        log("DAILY_REPORT", tw, tl, te, tto, len(lv))
 
 def try_res(sym, bar, side, sl, tp, ts0, ts1):
     bar_ms = {"1m":60000, "5m":300000, "15m":900000, "1H":3600000}
@@ -1319,9 +1366,9 @@ def check_live(st, is_shadow=False, pool_name=None):
 
 def scan():
     btc_cache.clear()
-    st = load_state(); clean(st)
+    st = load_state(); archive_history(st); clean(st)
     check_live(st, False); check_live(st, True); check_live(st, True, "sltp_compare")
-    save_state(st); daily_report(st)
+    archive_history(st); save_state(st); daily_report(st)
     ss = coins()
     if not ss:
         save_state(st)
@@ -1421,6 +1468,7 @@ def scan():
         save_state(st)
         log(f"[{tf}] hits {len(hits)} sent {cnt}")
     write_review_export(st)
+    archive_history(st)
     save_state(st)
     print(now_bj().strftime("%H:%M:%S"), "完成")
 
