@@ -297,8 +297,7 @@ def h4_filter(sym):
     if body < 0.5 * a4:
         return 0
     if amp > 1.5 * a4:
-        return 1 if c > o else -1 if c < o else 0
-    return 0
+        return 1 if c > o else -1 if c < o else 0    return 0
 
 def bars_since(d, ts): return max(int(len(d[d.ts >= ts])) - 1, 0)
 def load_state():
@@ -597,7 +596,6 @@ def review_update(st, s, d, is_shadow=False):
     item.setdefault("post", []).extend(new_rows)
     item["post"].sort(key=lambda x: int(x["ts"]))
     item["post"] = item["post"][-200:]
-
 def review_finish(st, s, result, is_shadow=False):
     rid = review_id(s, is_shadow)    item = next((x for x in st.get("kline_review", []) if x.get("id") == rid), None)
     if item is None and is_shadow:
@@ -810,6 +808,7 @@ def daily_report(st):
                 L.append(f"    {r['tf']}{TYP.get(r['type'],r['type'])} {r['sym'].replace('-USDT-SWAP','')} {DIR.get(r.get('dir',''),'?')} 分{r.get('score',0)} 入{r.get('entry',0):.8g} 损{r.get('orig_sl', r.get('sl',0)):.8g} 盈{r.get('tp',0):.8g} 影子组[{k}] MFE={r.get('mfe',0):.2f}% 进度{r.get('mfe_pct',0):.0f}%{mae} 开:{t_open} {'超时:' if r['result']=='TIMEOUT' else '平:'}{t_close}")
         sh_live = st.get("shadow", [])
         L.append(f"  影子在跟：{len(sh_live)}/{MAX_SHADOW} 条（明细不在日报展开）")
+        L.append(f"  止盈止损平行对照在跟：{len(st.get('sltp_compare', []))}/1200 条（独立池，不占A-L影子容量）")
     for title, sub_list, sort_key in [("🏆 止盈明细（{}条，按分数降序）：", [r for r in rs if r["result"]=="WIN" and "mfe" in r], lambda x:-x.get("score",0)),
                                       ("⏰ 超时明细（{}条，按止盈进度降序）：", [r for r in rs if r["result"]=="TIMEOUT" and "mfe" in r], lambda x:-x.get("mfe_pct",0)),
                                       ("📋 止损明细（{}条，按止盈进度降序，止盈=100%）：", [r for r in rs if r["result"]=="LOSS" and "mfe" in r], lambda x:-x.get("mfe_pct",0))]:
@@ -897,8 +896,7 @@ def prepare(d, tf, sym, st, sl_type="2k"):
         elif not has_wall and s >= need:
             tp = p + 2.0 * risk if side=="LONG" else p - 2.0 * risk
             rr = (tp - p) / risk if side == "LONG" else (p - tp) / risk
-            if rr >= need_rr:
-                out.append({"sym": sym, "tf": tf, "dir": side, "type": "PREPARE_R", "score": int(s), "entry": p, "sl": sl, "tp": tp, "rr": rr, "anchor": int(d.ts.iloc[-11]), "hi": 0.0, "lo": 0.0, "vr": vr})
+            if rr >= need_rr:                out.append({"sym": sym, "tf": tf, "dir": side, "type": "PREPARE_R", "score": int(s), "entry": p, "sl": sl, "tp": tp, "rr": rr, "anchor": int(d.ts.iloc[-11]), "hi": 0.0, "lo": 0.0, "vr": vr})
     valid = [x for x in out if valid_trade_levels(x["dir"], x["entry"], x["sl"], x["tp"])]
     return max(valid, key=lambda x: x["score"]) if valid else None
 
@@ -1197,8 +1195,7 @@ def send_signal(st, s):
         st.setdefault("sent", {})[key] = int(s["sent_ts"])
         s["alert_ts"], s["be_sent"] = int(time.time() * 1000), False
         if key not in {sdk(x.get("sym",""), x.get("tf",""), x.get("dir",""), x.get("type","")) for x in st.get("live", [])}:
-            st.setdefault("live", []).append({k: s[k] for k in ("sym","tf","dir","type","entry","sl","tp","score","rr","hi","lo","sent_ts","alert_ts","be_sent") if k in s})
-            review_data = candles(s["sym"], TF[s["tf"]][0], TF[s["tf"]][1])
+            st.setdefault("live", []).append({k: s[k] for k in ("sym","tf","dir","type","entry","sl","tp","score","rr","hi","lo","sent_ts","alert_ts","be_sent") if k in s})            review_data = candles(s["sym"], TF[s["tf"]][0], TF[s["tf"]][1])
             review_start(st, s, review_data, False)
         return True
     return False
