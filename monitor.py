@@ -41,6 +41,7 @@ TYP = {
     "LAB_L": "实验室L最大止损距离过滤"
 }
 cache, btc_cache, stop, last_req = {}, {}, False, [0.0]
+review_diag_cache = {}
 
 def hdr():
     return {"User-Agent": random.choice(UAS), "Accept": "application/json", "Referer": "https://www.okx.com/"}
@@ -315,7 +316,7 @@ def _num(v, digits=6):
     except (TypeError, ValueError, OverflowError):
         return None
 
-def review_diagnostics(d, signal_ts):
+def review_diagnostics(d, signal_ts, timeframe="1H"):
     """Closed-candle diagnostics only; descriptive fields, never used to create live signals."""
     if d is None or len(d) < 30: return {}
     x = d.reset_index(drop=True).copy()
@@ -395,7 +396,7 @@ def review_diagnostics(d, signal_ts):
     htf_bias = ["N/A"] * len(x)
     if len(x) > 0 and int(x.ts.iloc[-1] - x.ts.iloc[0]) <= 20 * 86400000:
         if len(x) > 1 and int(x.ts.iloc[1] - x.ts.iloc[0]) == 3600000:
-            bucket = ((x.ts + 3600000) // 14400000).astype("int64")
+            bucket = (x.ts // 14400000).astype("int64")
             completed_bucket = bucket.where(((x.ts + 3600000) % 14400000) == 0, bucket - 1)
             h4 = x.assign(bucket=bucket).groupby("bucket").agg(
                 o=("o", "first"), h=("h", "max"), l=("l", "min"), c=("c", "last"), v=("v", "sum")
@@ -493,7 +494,7 @@ def review_diagnostics(d, signal_ts):
         "structure": {"bias": struct_bias[i], "last_confirmed_swing_high": _num(last_highs[i]),
                       "last_confirmed_swing_low": _num(last_lows[i]), "bos_event": bos_events[i],
                       "pivot_confirmation_bars": 5},
-        "levels": {"vwap_utc_day": _num(vwap.iloc[i]),
+        "levels": {"vwap_utc_day": None if timeframe == "1D" else _num(vwap.iloc[i]),
                    "previous_utc_day_high": _num(prev_map_h.get(day)),
                    "previous_utc_day_low": _num(prev_map_l.get(day))},
         "scores": {"long": int(long_trend+long_mom+long_strength+long_volume+long_htf),
@@ -558,7 +559,13 @@ def review_start(st, s, d, is_shadow=False, reasons=None):
     sig_ts = int(s.get("sent_ts") or s.get("anchor") or d.ts.iloc[-1])
     pre_rows = [row for row in rows if int(row["ts"]) <= sig_ts][-100:]
     post_rows = [row for row in rows if int(row["ts"]) > sig_ts][-200:]
-    diagnostics = review_diagnostics(d, sig_ts)
+    diag_key = (s["sym"], s["tf"], sig_ts)
+    diagnostics = review_diag_cache.get(diag_key)
+    if diagnostics is None:
+        diagnostics = review_diagnostics(d, sig_ts, s.get("tf", "1H"))
+        if len(review_diag_cache) > 2000:
+            review_diag_cache.clear()
+        review_diag_cache[diag_key] = diagnostics
     records.append({
         "id": rid, "sym": s["sym"], "tf": s["tf"], "dir": s["dir"], "type": s["type"],
         "category": "shadow" if is_shadow else "live", "reasons": list(reasons or []),
