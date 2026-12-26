@@ -910,7 +910,8 @@ def normal(d, tf, sym, st, sl_type="2k"):
     def add(side, typ, sl, tp, need_rr):
         if not valid_trade_levels(side, p, sl, tp): return
         if (side == "LONG" and p <= d.o.iloc[-1]) or (side == "SHORT" and p >= d.o.iloc[-1]): return
-        if (side == "LONG" and h4_bias == -1) or (side == "SHORT" and h4_bias == 1): return        if (side == "LONG" and bs < 0) or (side == "SHORT" and bs > 0): return
+        if (side == "LONG" and h4_bias == -1) or (side == "SHORT" and h4_bias == 1): return
+        if (side == "LONG" and bs < 0) or (side == "SHORT" and bs > 0): return
         if sl == p or tp == p: return
         rr = (tp - p) / (p - sl) if side == "LONG" else (p - tp) / (sl - p)
         if rr <= 0: return
