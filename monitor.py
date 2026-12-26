@@ -609,9 +609,9 @@ def review_finish(st, s, result, is_shadow=False):
 
 def write_review_export(st):
     payload = {
-        "format": "okx_usdt_swap_kline_review_v1",
+        "format": "okx_usdt_swap_kline_review_v2",
         "updated_at": int(time.time()),
-        "description": "Up to 100 closed candles at or before signal_ts in pre; only candles after signal_ts in post; OHLCV, EMA20/60/120 and ATR14.",
+        "description": "Up to 100 closed candles at or before signal_ts in pre; only candles after signal_ts in post; OHLCV, EMA20/60/120 and ATR14. Each new record includes signal-time diagnostics: candle anatomy, EMA20/50/200, RSI, MACD, ADX/DI, relative volume, ATR percentile, confirmed BOS structure, 4H bias from closed 1H bars, UTC VWAP/previous-day levels, five-factor descriptive scores, and the last five closed candles. Diagnostics do not create or filter live signals.",
         "records": st.get("kline_review", [])
     }
     with open("kline_review_export.json.tmp", "w", encoding="utf8") as f:
