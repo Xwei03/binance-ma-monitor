@@ -307,6 +307,203 @@ def save_state(st):
     with open(STATE + ".tmp", "w", encoding="utf8") as f: json.dump(st, f, ensure_ascii=False)
     os.replace(STATE + ".tmp", STATE)
 
+
+def _num(v, digits=6):
+    try:
+        if pd.isna(v) or not math.isfinite(float(v)): return None
+        return round(float(v), digits)
+    except (TypeError, ValueError, OverflowError):
+        return None
+
+def review_diagnostics(d, signal_ts):
+    """Closed-candle diagnostics only; descriptive fields, never used to create live signals."""
+    if d is None or len(d) < 30: return {}
+    x = d.reset_index(drop=True).copy()
+    c, h, l, o, v = x.c, x.h, x.l, x.o, x.v
+    e20, e50, e200 = ema(c, 20), ema(c, 50), ema(c, 200)
+    a = atr(x)
+    delta = c.diff()
+    gain = delta.clip(lower=0).ewm(alpha=1/14, adjust=False, min_periods=14).mean()
+    loss = (-delta.clip(upper=0)).ewm(alpha=1/14, adjust=False, min_periods=14).mean()
+    rs = gain / loss.replace(0, float("nan"))
+    rsi = 100 - 100 / (1 + rs)
+    rsi = rsi.where(loss != 0, 100)
+    macd_line = ema(c, 12) - ema(c, 26)
+    macd_signal = ema(macd_line, 9)
+    macd_hist = macd_line - macd_signal
+    up, down = h.diff(), -l.diff()
+    plus_dm = up.where((up > down) & (up > 0), 0.0)
+    minus_dm = down.where((down > up) & (down > 0), 0.0)
+    prev_c = c.shift(1)
+    tr = pd.concat([(h-l), (h-prev_c).abs(), (l-prev_c).abs()], axis=1).max(axis=1)
+    atr_w = tr.ewm(alpha=1/14, adjust=False, min_periods=14).mean()
+    di_plus = 100 * plus_dm.ewm(alpha=1/14, adjust=False, min_periods=14).mean() / atr_w.replace(0, float("nan"))
+    di_minus = 100 * minus_dm.ewm(alpha=1/14, adjust=False, min_periods=14).mean() / atr_w.replace(0, float("nan"))
+    dx = 100 * (di_plus-di_minus).abs() / (di_plus+di_minus).replace(0, float("nan"))
+    adx = dx.ewm(alpha=1/14, adjust=False, min_periods=14).mean()
+    vol_avg = v.rolling(20, min_periods=5).mean()
+    rel_vol = v / vol_avg.replace(0, float("nan"))
+    atr_rank = a.rolling(100, min_periods=20).apply(
+        lambda z: float((z <= z[-1]).sum()) * 100.0 / len(z), raw=True
+    )
+
+    # UTC-day anchored VWAP and previous UTC-day high/low.
+    day_key = (x.ts // 86400000).astype("int64")
+    typical = (h + l + c) / 3
+    pv = typical * v
+    cum_pv = pv.groupby(day_key).cumsum()
+    cum_v = v.groupby(day_key).cumsum().replace(0, float("nan"))
+    vwap = cum_pv / cum_v
+    daily = x.assign(day=day_key).groupby("day").agg(pdh=("h", "max"), pdl=("l", "min"))
+    daily["prev_pdh"], daily["prev_pdl"] = daily.pdh.shift(1), daily.pdl.shift(1)
+    prev_map_h, prev_map_l = daily.prev_pdh.to_dict(), daily.prev_pdl.to_dict()
+
+    # Confirmed 5-left/5-right pivots. A pivot is not exposed until all five
+    # right-hand candles have closed, preventing look-ahead/repainting.
+    swing_highs, swing_lows = [], []
+    last_highs, last_lows, bos_events, struct_bias = [], [], [], []
+    for i in range(len(x)):
+        pivot_i = i - 5
+        if pivot_i >= 5:
+            wh = h.iloc[pivot_i-5:pivot_i+6]
+            wl = l.iloc[pivot_i-5:pivot_i+6]
+            ph, pl = h.iloc[pivot_i], l.iloc[pivot_i]
+            if ph >= wh.max() and int((wh == ph).sum()) == 1:
+                swing_highs.append((pivot_i, float(ph)))
+            if pl <= wl.min() and int((wl == pl).sum()) == 1:
+                swing_lows.append((pivot_i, float(pl)))
+        hs = [z[1] for z in swing_highs[-2:]]
+        ls = [z[1] for z in swing_lows[-2:]]
+        last_highs.append(swing_highs[-1][1] if swing_highs else None)
+        last_lows.append(swing_lows[-1][1] if swing_lows else None)
+        if len(hs) == 2 and len(ls) == 2 and hs[-1] > hs[-2] and ls[-1] > ls[-2]:
+            struct_bias.append("BULLISH")
+        elif len(hs) == 2 and len(ls) == 2 and hs[-1] < hs[-2] and ls[-1] < ls[-2]:
+            struct_bias.append("BEARISH")
+        else:
+            struct_bias.append("MIXED")
+        prev_close = c.iloc[i-1] if i else float("nan")
+        sh, sl = last_highs[-1], last_lows[-1]
+        if sh is not None and c.iloc[i] > sh and (pd.isna(prev_close) or prev_close <= sh):
+            bos_events.append("BREAK_UP")
+        elif sl is not None and c.iloc[i] < sl and (pd.isna(prev_close) or prev_close >= sl):
+            bos_events.append("BREAK_DOWN")
+        else:
+            bos_events.append("NONE")
+
+    # Build closed 4H candles from already-closed 1H bars; no extra API calls.
+    htf_bias = ["N/A"] * len(x)
+    if len(x) > 0 and int(x.ts.iloc[-1] - x.ts.iloc[0]) <= 20 * 86400000:
+        if len(x) > 1 and int(x.ts.iloc[1] - x.ts.iloc[0]) == 3600000:
+            bucket = ((x.ts + 3600000) // 14400000).astype("int64")
+            completed_bucket = bucket.where(((x.ts + 3600000) % 14400000) == 0, bucket - 1)
+            h4 = x.assign(bucket=bucket).groupby("bucket").agg(
+                o=("o", "first"), h=("h", "max"), l=("l", "min"), c=("c", "last"), v=("v", "sum")
+            )
+            h4["ema50"] = ema(h4.c, 50)
+            for i, b in enumerate(completed_bucket):
+                eligible = h4[h4.index <= int(b)]
+                if len(eligible):
+                    q = eligible.iloc[-1]
+                    if pd.notna(q.ema50):
+                        htf_bias[i] = "UP" if q.c > q.ema50 else "DOWN" if q.c < q.ema50 else "FLAT"
+
+    def candle_info(i):
+        op, hi, lo, cl = float(o.iloc[i]), float(h.iloc[i]), float(l.iloc[i]), float(c.iloc[i])
+        rng = max(hi-lo, 0.0)
+        body = abs(cl-op)
+        upper = hi-max(op,cl)
+        lower = min(op,cl)-lo
+        direction = "bull" if cl > op else "bear" if cl < op else "flat"
+        pattern = "NONE"
+        if rng <= 0:
+            pattern = "FLAT"
+        elif i > 0:
+            po, pc = float(o.iloc[i-1]), float(c.iloc[i-1])
+            if cl > op and pc < po and cl >= po and op <= pc: pattern = "BULLISH_ENGULFING"
+            elif cl < op and pc > po and op >= pc and cl <= po: pattern = "BEARISH_ENGULFING"
+            elif body/rng <= .10: pattern = "DOJI"
+            elif lower >= 2*body and upper/rng <= .15: pattern = "HAMMER"
+            elif upper >= 2*body and lower/rng <= .15: pattern = "SHOOTING_STAR"
+            elif body/rng >= .90: pattern = "BULLISH_MARUBOZU" if cl > op else "BEARISH_MARUBOZU"
+            elif hi < float(h.iloc[i-1]) and lo > float(l.iloc[i-1]): pattern = "INSIDE_BAR"
+            elif hi > float(h.iloc[i-1]) and lo < float(l.iloc[i-1]): pattern = "OUTSIDE_BAR"
+            elif pd.notna(a.iloc[i]) and rng >= 1.8*float(a.iloc[i]): pattern = "WIDE_RANGE_BULL" if cl > op else "WIDE_RANGE_BEAR"
+        prev = float(c.iloc[i-1]) if i else None
+        return {
+            "direction": direction, "body_pct": _num(body/rng*100 if rng else 0, 2),
+            "upper_wick_pct": _num(upper/rng*100 if rng else 0, 2),
+            "lower_wick_pct": _num(lower/rng*100 if rng else 0, 2),
+            "range_atr": _num(rng/float(a.iloc[i]) if pd.notna(a.iloc[i]) and a.iloc[i] else None, 3),
+            "close_position_pct": _num((cl-lo)/rng*100 if rng else 50, 2),
+            "gap_pct": _num((op-prev)/prev*100 if prev else None, 3),
+            "pattern": pattern
+        }
+
+    # Select the signal candle (latest completed bar at/before signal timestamp).
+    eligible_idx = [i for i, ts in enumerate(x.ts) if int(ts) <= int(signal_ts)]
+    if not eligible_idx: return {}
+    i = eligible_idx[-1]
+    ci = candle_info(i)
+    rv = _num(rel_vol.iloc[i], 3)
+    rsi_v, mh, mh_prev = rsi.iloc[i], macd_hist.iloc[i], macd_hist.iloc[i-1] if i else float("nan")
+    dp, dm, ax = di_plus.iloc[i], di_minus.iloc[i], adx.iloc[i]
+    e20v, e50v, e200v = e20.iloc[i], e50.iloc[i], e200.iloc[i]
+    htf = htf_bias[i]
+    bull_vol = ci["direction"] == "bull"
+    bear_vol = ci["direction"] == "bear"
+    long_trend = (7 if e20v > e50v else 0) + (7 if e50v > e200v else 0) + (6 if c.iloc[i] > e20v else 0)
+    short_trend = (7 if e20v < e50v else 0) + (7 if e50v < e200v else 0) + (6 if c.iloc[i] < e20v else 0)
+    long_mom = (10 if pd.notna(rsi_v) and rsi_v > 50 else 0) + (5 if pd.notna(mh) and mh > 0 else 0) + (5 if pd.notna(mh) and pd.notna(mh_prev) and mh > mh_prev else 0)
+    short_mom = (10 if pd.notna(rsi_v) and rsi_v < 50 else 0) + (5 if pd.notna(mh) and mh < 0 else 0) + (5 if pd.notna(mh) and pd.notna(mh_prev) and mh < mh_prev else 0)
+    if pd.notna(rsi_v) and rsi_v >= 75: long_mom -= 6
+    if pd.notna(rsi_v) and rsi_v <= 25: short_mom -= 6
+    long_strength = (10 if pd.notna(dp) and pd.notna(dm) and dp > dm else 0) + (10 if pd.notna(ax) and ax >= 20 else 0)
+    short_strength = (10 if pd.notna(dp) and pd.notna(dm) and dm > dp else 0) + (10 if pd.notna(ax) and ax >= 20 else 0)
+    long_volume = 20 if bull_vol and rv is not None and rv >= 1.5 else 12 if bull_vol and rv is not None and rv >= 1 else 6 if bull_vol else 0
+    short_volume = 20 if bear_vol and rv is not None and rv >= 1.5 else 12 if bear_vol and rv is not None and rv >= 1 else 6 if bear_vol else 0
+    long_htf = 20 if htf == "UP" else 0 if htf == "DOWN" else 10
+    short_htf = 20 if htf == "DOWN" else 0 if htf == "UP" else 10
+    atrp = atr_rank.iloc[i]
+    if pd.notna(atrp) and atrp >= 90: regime = "HIGH_VOLATILITY"
+    elif c.iloc[i] > e200v and e200.iloc[i] > e200.iloc[max(0,i-5)] and pd.notna(ax) and ax >= 20: regime = "TREND_UP"
+    elif c.iloc[i] < e200v and e200.iloc[i] < e200.iloc[max(0,i-5)] and pd.notna(ax) and ax >= 20: regime = "TREND_DOWN"
+    else: regime = "RANGE"
+    recent = []
+    for j in range(max(0, i-4), i+1):
+        z = candle_info(j)
+        recent.append({"bars_ago": i-j, "ts": int(x.ts.iloc[j]), "o": _num(o.iloc[j]), "h": _num(h.iloc[j]),
+                       "l": _num(l.iloc[j]), "c": _num(c.iloc[j]), "pattern": z["pattern"],
+                       "direction": z["direction"], "body_pct": z["body_pct"],
+                       "upper_wick_pct": z["upper_wick_pct"], "lower_wick_pct": z["lower_wick_pct"],
+                       "close_position_pct": z["close_position_pct"], "rel_volume": _num(rel_vol.iloc[j],3)})
+    day = int(day_key.iloc[i])
+    return {
+        "version": "opus_style_diagnostics_v1",
+        "signal_candle_ts": int(x.ts.iloc[i]),
+        "candle": ci,
+        "trend": {"ema20": _num(e20v), "ema50": _num(e50v), "ema200": _num(e200v),
+                  "ema20_gt_50": bool(e20v > e50v), "ema50_gt_200": bool(e50v > e200v),
+                  "market_regime": regime, "htf_4h_bias": htf},
+        "momentum": {"rsi14": _num(rsi_v,2), "macd": _num(macd_line.iloc[i]),
+                     "macd_signal": _num(macd_signal.iloc[i]), "macd_hist": _num(mh)},
+        "strength": {"adx14": _num(ax,2), "di_plus": _num(dp,2), "di_minus": _num(dm,2)},
+        "volume_volatility": {"relative_volume20": rv, "atr14": _num(a.iloc[i]),
+                              "atr_percentile100": _num(atrp,1)},
+        "structure": {"bias": struct_bias[i], "last_confirmed_swing_high": _num(last_highs[i]),
+                      "last_confirmed_swing_low": _num(last_lows[i]), "bos_event": bos_events[i],
+                      "pivot_confirmation_bars": 5},
+        "levels": {"vwap_utc_day": _num(vwap.iloc[i]),
+                   "previous_utc_day_high": _num(prev_map_h.get(day)),
+                   "previous_utc_day_low": _num(prev_map_l.get(day))},
+        "scores": {"long": int(long_trend+long_mom+long_strength+long_volume+long_htf),
+                   "short": int(short_trend+short_mom+short_strength+short_volume+short_htf),
+                   "long_factors": {"trend": int(long_trend), "momentum": int(long_mom), "strength": int(long_strength), "volume": int(long_volume), "htf": int(long_htf)},
+                   "short_factors": {"trend": int(short_trend), "momentum": int(short_mom), "strength": int(short_strength), "volume": int(short_volume), "htf": int(short_htf)},
+                   "note": "Descriptive only; not a live trigger or a change to formal strategy."},
+        "recent_candles": recent
+    }
+
 def review_pack(d):
     e20, e60, e120, a14 = ema(d.c, 20), ema(d.c, 60), ema(d.c, 120), atr(d)
     rows = []
@@ -361,6 +558,7 @@ def review_start(st, s, d, is_shadow=False, reasons=None):
     sig_ts = int(s.get("sent_ts") or s.get("anchor") or d.ts.iloc[-1])
     pre_rows = [row for row in rows if int(row["ts"]) <= sig_ts][-100:]
     post_rows = [row for row in rows if int(row["ts"]) > sig_ts][-200:]
+    diagnostics = review_diagnostics(d, sig_ts)
     records.append({
         "id": rid, "sym": s["sym"], "tf": s["tf"], "dir": s["dir"], "type": s["type"],
         "category": "shadow" if is_shadow else "live", "reasons": list(reasons or []),
@@ -368,9 +566,12 @@ def review_start(st, s, d, is_shadow=False, reasons=None):
         "created_at": int(time.time()), "entry": float(s.get("entry", 0)),
         "sl": float(s.get("sl", 0)), "tp": float(s.get("tp", 0)),
         "rr": float(s.get("rr", 0) or 0), "status": "ACTIVE",
+        "diagnostics": diagnostics,
         "pre": pre_rows, "post": post_rows
     })
     trim_review_records(st)
+
+
 
 def review_update(st, s, d, is_shadow=False):
     rid = review_id(s, is_shadow)
