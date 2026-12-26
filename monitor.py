@@ -597,7 +597,8 @@ def review_update(st, s, d, is_shadow=False):
     item["post"].sort(key=lambda x: int(x["ts"]))
     item["post"] = item["post"][-200:]
 def review_finish(st, s, result, is_shadow=False):
-    rid = review_id(s, is_shadow)    item = next((x for x in st.get("kline_review", []) if x.get("id") == rid), None)
+    rid = review_id(s, is_shadow)
+    item = next((x for x in st.get("kline_review", []) if x.get("id") == rid), None)
     if item is None and is_shadow:
         legacy_id = "|".join([s["sym"], s["tf"], s["dir"], s["type"], str(int(s.get("sent_ts") or s.get("anchor") or 0)), "shadow"])
         item = next((x for x in st.get("kline_review", []) if x.get("id") == legacy_id), None)
