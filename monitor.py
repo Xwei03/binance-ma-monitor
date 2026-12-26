@@ -333,7 +333,7 @@ def archive_history(st):
 
 
 def archive_daily_snapshot(day, live, shadow_live, sltp_live):
-    """Refresh UTC calendar-day totals from the permanent settlement archive."""
+    """Refresh UTC-day totals and backfill every settlement day still present in history."""
     path = "history_ledger.json"
     try:
         with open(path, encoding="utf8") as f:
@@ -341,17 +341,31 @@ def archive_daily_snapshot(day, live, shadow_live, sltp_live):
     except (OSError, ValueError):
         ledger = {"version": 1, "settled": {}, "daily": {}}
     rows = list(ledger.setdefault("settled", {}).values())
-    def settled_on_day(row):
+    by_day = {}
+    for row in rows:
         stamp = int(row.get("rec_ts", 0) / 1000) if row.get("rec_ts") else int(row.get("ts", 0))
-        return stamp > 0 and datetime.fromtimestamp(stamp, timezone.utc).strftime("%Y-%m-%d") == day
-    formal = [r for r in rows if not r.get("shadow") and settled_on_day(r)]
-    shadows = [r for r in rows if r.get("shadow") and settled_on_day(r)]
+        if stamp <= 0:
+            continue
+        settled_day = datetime.fromtimestamp(stamp, timezone.utc).strftime("%Y-%m-%d")
+        bucket = by_day.setdefault(settled_day, {"formal": [], "shadow": []})
+        bucket["shadow" if row.get("shadow") else "formal"].append(row)
+    daily = ledger.setdefault("daily", {})
     count = lambda items: {k: sum(1 for r in items if r.get("result") == k)
                            for k in ("WIN", "LOSS", "BE", "TIMEOUT", "ERROR")}
-    ledger.setdefault("daily", {})[day] = {
+    for settled_day, bucket in by_day.items():
+        old = daily.get(settled_day, {})
+        daily[settled_day] = {
+            "updated_at": int(time.time()),
+            "formal_settled": count(bucket["formal"]),
+            "shadow_settled": count(bucket["shadow"]),
+            "formal_active": old.get("formal_active"),
+            "shadow_active": old.get("shadow_active"),
+            "sltp_compare_active": old.get("sltp_compare_active")
+        }
+    daily[day] = {
         "updated_at": int(time.time()),
-        "formal_settled": count(formal),
-        "shadow_settled": count(shadows),
+        "formal_settled": count(by_day.get(day, {}).get("formal", [])),
+        "shadow_settled": count(by_day.get(day, {}).get("shadow", [])),
         "formal_active": len(live),
         "shadow_active": len(shadow_live),
         "sltp_compare_active": len(sltp_live)
