@@ -730,7 +730,7 @@ def post_long(lines, max_len=1500, gap=2.0):
 def clean(st):
     c = (int(time.time()) - KEEP_SENT_DAYS * 86400) * 1000
     is_keep = lambda v: v.get("ts", 0) >= c if isinstance(v, dict) else v >= c
-    for k in ["sent", "cool", "shadow_cool"]: st[k] = {k2: v for k2, v in st.get(k, {}).items() if is_keep(v)}
+    for k in ["sent", "cool", "shadow_cool", "sltp_cool"]: st[k] = {k2: v for k2, v in st.get(k, {}).items() if is_keep(v)}
     kc = int(time.time()) - KEEP_RESULT_DAYS * 86400
     st["results"] = [r for r in st.get("results", []) if r.get("ts", 0) >= kc]
     kr_cut = int(time.time()) - 30 * 86400
@@ -1360,7 +1360,6 @@ def scan():
                 atr_cmp = atr(dd).iloc[-1]
                 if pd.notna(atr_cmp) and float(atr_cmp) > 0:
                     atr_cmp = float(atr_cmp)
-                    current_risk = abs(entry_cmp - float(s["sl"]))
                     opus_sl = entry_cmp - 1.5*atr_cmp if side_cmp == "LONG" else entry_cmp + 1.5*atr_cmp
                     opus_risk = abs(entry_cmp - opus_sl)
                     opus_tp1 = entry_cmp + 1.5*opus_risk if side_cmp == "LONG" else entry_cmp - 1.5*opus_risk
