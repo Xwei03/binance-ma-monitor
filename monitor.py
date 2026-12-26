@@ -38,7 +38,10 @@ TYP = {
     "LAB_I": "实验室I突破末端过滤增强",
     "LAB_J": "实验室J假突破趋势确认",
     "LAB_K": "实验室K趋势突破位置量能过滤",
-    "LAB_L": "实验室L最大止损距离过滤"
+    "LAB_L": "实验室L最大止损距离过滤",
+    "SLTP_CURRENT": "止盈止损对照-现行",
+    "SLTP_OPUS": "止盈止损对照-Opus",
+    "SLTP_STRUCTURE": "止盈止损对照-优化结构"
 }
 cache, btc_cache, stop, last_req = {}, {}, False, [0.0]
 review_diag_cache = {}
@@ -298,11 +301,10 @@ def h4_filter(sym):
     return 0
 
 def bars_since(d, ts): return max(int(len(d[d.ts >= ts])) - 1, 0)
-
 def load_state():
     try:
         with open(STATE, encoding="utf8") as f: return json.load(f)
-    except Exception: return {"sent":{}, "cool":{}, "live":[], "results":[], "shadow":[], "shadow_cool":{}, "last_report":""}
+    except Exception: return {"sent":{}, "cool":{}, "live":[], "results":[], "shadow":[], "shadow_cool":{}, "sltp_compare":[], "sltp_cool":{}, "last_report":""}
 
 def save_state(st):
     with open(STATE + ".tmp", "w", encoding="utf8") as f: json.dump(st, f, ensure_ascii=False)
@@ -597,8 +599,7 @@ def review_update(st, s, d, is_shadow=False):
     item["post"] = item["post"][-200:]
 
 def review_finish(st, s, result, is_shadow=False):
-    rid = review_id(s, is_shadow)
-    item = next((x for x in st.get("kline_review", []) if x.get("id") == rid), None)
+    rid = review_id(s, is_shadow)    item = next((x for x in st.get("kline_review", []) if x.get("id") == rid), None)
     if item is None and is_shadow:
         legacy_id = "|".join([s["sym"], s["tf"], s["dir"], s["type"], str(int(s.get("sent_ts") or s.get("anchor") or 0)), "shadow"])
         item = next((x for x in st.get("kline_review", []) if x.get("id") == legacy_id), None)
@@ -663,6 +664,24 @@ def rec_shadow(st, sym, tf, side, typ, p, sl, tp, reasons, d, score):
     st.setdefault("shadow", []).append(shadow)
     review_start(st, shadow, d, True, reasons)
     cool[key] = int(d.ts.iloc[-1])
+
+def rec_sltp_compare(st, sym, tf, side, variant, entry, sl, tp, tp2, reasons, d, score, signal_type):
+    """Independent paired SL/TP experiment pool; does not consume the A-L shadow capacity."""
+    if not valid_trade_levels(side, entry, sl, tp): return
+    sig_ts = int(d.ts.iloc[-1])
+    key = f"{sym}|{tf}|{side}|{variant}|{sig_ts}"
+    if any(x.get("compare_key") == key for x in st.get("sltp_compare", [])): return
+    cool = st.setdefault("sltp_cool", {})
+    cool_key = f"{sym}|{tf}|{side}|{variant}"
+    if cool_key in cool and bars_since(d, int(cool[cool_key])) < 12: return
+    item = {"sym":sym, "tf":tf, "dir":side, "type":variant, "source_type":signal_type,
+            "reasons":list(reasons), "entry":float(entry), "sl":float(sl), "orig_sl":float(sl),
+            "tp":float(tp), "tp2":float(tp2) if tp2 else None, "score":int(score),
+            "ts":int(time.time()), "sent_ts":sig_ts, "a":float(atr(d).iloc[-1]),
+            "compare_key":key}
+    st.setdefault("sltp_compare", []).append(item)
+    review_start(st, item, d, True, reasons)
+    cool[cool_key] = sig_ts
 
 def post(txt):
     if not WEBHOOK: return False
@@ -735,6 +754,7 @@ def clean(st):
     # Mark these as tracking-lost, not WIN/LOSS, and retain their K-line evidence.
     active_ids = {review_id(x, False) for x in st.get("live", [])}
     active_ids.update(review_id(x, True) for x in st.get("shadow", []))
+    active_ids.update(review_id(x, True) for x in st.get("sltp_compare", []))
     for item in st.get("kline_review", []):
         if item.get("status") == "ACTIVE" and item.get("id") not in active_ids:
             item["status"] = "TRACKING_LOST"
@@ -897,8 +917,7 @@ def normal(d, tf, sym, st, sl_type="2k"):
     def add(side, typ, sl, tp, need_rr):
         if not valid_trade_levels(side, p, sl, tp): return
         if (side == "LONG" and p <= d.o.iloc[-1]) or (side == "SHORT" and p >= d.o.iloc[-1]): return
-        if (side == "LONG" and h4_bias == -1) or (side == "SHORT" and h4_bias == 1): return
-        if (side == "LONG" and bs < 0) or (side == "SHORT" and bs > 0): return
+        if (side == "LONG" and h4_bias == -1) or (side == "SHORT" and h4_bias == 1): return        if (side == "LONG" and bs < 0) or (side == "SHORT" and bs > 0): return
         if sl == p or tp == p: return
         rr = (tp - p) / (p - sl) if side == "LONG" else (p - tp) / (sl - p)
         if rr <= 0: return
@@ -1197,8 +1216,7 @@ def managed_shadow_exit(s, f):
     last_managed_ts = int(s.get("managed_ts", s.get("sent_ts", 0)) or 0)
     fresh = f[f.ts > last_managed_ts]
     for _, r in fresh.iterrows():
-        hs = (r.l <= sl) if side == "LONG" else (r.h >= sl)
-        ht = (r.h >= tp) if side == "LONG" else (r.l <= tp)
+        hs = (r.l <= sl) if side == "LONG" else (r.h >= sl)        ht = (r.h >= tp) if side == "LONG" else (r.l <= tp)
         if hs:
             s["sl"], s["best_fav"], s["managed_ts"], s["managed_exit_ts"] = sl, best, int(r.ts), int(r.ts)
             pnl = (sl - entry) if side == "LONG" else (entry - sl)
@@ -1222,8 +1240,8 @@ def managed_shadow_exit(s, f):
     return None
 
 
-def check_live(st, is_shadow=False):
-    pool_key, keep = ("shadow" if is_shadow else "live"), []
+def check_live(st, is_shadow=False, pool_name=None):
+    pool_key, keep = (pool_name or ("shadow" if is_shadow else "live")), []
     for s in st.get(pool_key) or []:
         tf = s.get("tf")
         if tf not in TF: continue
@@ -1300,13 +1318,13 @@ def check_live(st, is_shadow=False):
         keep.append(s)
     # Formal and shadow pools have different capacities; never truncate
     # 300 shadow entries to the 20-entry formal limit.
-    pool_limit = MAX_SHADOW if is_shadow else MAX_LIVE
+    pool_limit = 1200 if pool_key == "sltp_compare" else (MAX_SHADOW if is_shadow else MAX_LIVE)
     st[pool_key] = keep[-pool_limit:]
 
 def scan():
     btc_cache.clear()
     st = load_state(); clean(st)
-    check_live(st, False); check_live(st, True)
+    check_live(st, False); check_live(st, True); check_live(st, True, "sltp_compare")
     save_state(st); daily_report(st)
     ss = coins()
     if not ss:
@@ -1333,6 +1351,28 @@ def scan():
                 s = signal(dd, tf, sym, st, sl_type="2k")
                 if not s:
                     continue
+                # Three paired SL/TP shadows: identical source signal and close entry;
+                # only the stop/target map changes. Kept outside A-L shadow capacity.
+                entry_cmp, side_cmp = float(s["entry"]), s["dir"]
+                atr_cmp = atr(dd).iloc[-1]
+                if pd.notna(atr_cmp) and float(atr_cmp) > 0:
+                    atr_cmp = float(atr_cmp)
+                    current_risk = abs(entry_cmp - float(s["sl"]))
+                    opus_sl = entry_cmp - 1.5*atr_cmp if side_cmp == "LONG" else entry_cmp + 1.5*atr_cmp
+                    opus_risk = abs(entry_cmp - opus_sl)
+                    opus_tp1 = entry_cmp + 1.5*opus_risk if side_cmp == "LONG" else entry_cmp - 1.5*opus_risk
+                    opus_tp2 = entry_cmp + 3.0*opus_risk if side_cmp == "LONG" else entry_cmp - 3.0*opus_risk
+                    rec_sltp_compare(st, sym, tf, side_cmp, "SLTP_CURRENT", entry_cmp, float(s["sl"]), float(s["tp"]),
+                                     None, ["止盈止损对照-现行"], dd, s["score"], s["type"])
+                    rec_sltp_compare(st, sym, tf, side_cmp, "SLTP_OPUS", entry_cmp, opus_sl, opus_tp1,
+                                     opus_tp2, ["止盈止损对照-Opus"], dd, s["score"], s["type"])
+                    swing_side = "sup" if side_cmp == "LONG" else "res"
+                    swing_levels = find_swing_levels(dd, tf, entry_cmp, swing_side, use_close=False)
+                    if swing_levels:
+                        swing_sl = swing_levels[0][0] - atr_cmp if side_cmp == "LONG" else swing_levels[0][0] + atr_cmp
+                        if valid_trade_levels(side_cmp, entry_cmp, swing_sl, float(s["tp"])):
+                            rec_sltp_compare(st, sym, tf, side_cmp, "SLTP_STRUCTURE", entry_cmp, swing_sl, float(s["tp"]),
+                                             None, ["止盈止损对照-优化结构"], dd, s["score"], s["type"])
                 # K/L are shadow-only tests derived from the actual formal signal.
                 # They never alter the production signal or Feishu message.
                 a_sig = atr(dd).iloc[-1]
