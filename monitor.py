@@ -332,29 +332,33 @@ def archive_history(st):
     os.replace(path + ".tmp", path)
 
 
-def archive_daily_snapshot(day, formal, shadows, live, shadow_live, sltp_live):
+def archive_daily_snapshot(day, live, shadow_live, sltp_live):
+    """Refresh UTC calendar-day totals from the permanent settlement archive."""
     path = "history_ledger.json"
     try:
         with open(path, encoding="utf8") as f:
             ledger = json.load(f)
     except (OSError, ValueError):
         ledger = {"version": 1, "settled": {}, "daily": {}}
-    daily = ledger.setdefault("daily", {})
-    if day not in daily:
-        count = lambda rows: {k: sum(1 for r in rows if r.get("result") == k)
-                              for k in ("WIN", "LOSS", "BE", "TIMEOUT", "ERROR")}
-        daily[day] = {
-            "snapshot_at": int(time.time()),
-            "formal_rolling_24h": count(formal),
-            "shadow_rolling_24h": count(shadows),
-            "formal_active": len(live),
-            "shadow_active": len(shadow_live),
-            "sltp_compare_active": len(sltp_live)
-        }
+    rows = list(ledger.setdefault("settled", {}).values())
+    def settled_on_day(row):
+        stamp = int(row.get("rec_ts", 0) / 1000) if row.get("rec_ts") else int(row.get("ts", 0))
+        return stamp > 0 and datetime.fromtimestamp(stamp, timezone.utc).strftime("%Y-%m-%d") == day
+    formal = [r for r in rows if not r.get("shadow") and settled_on_day(r)]
+    shadows = [r for r in rows if r.get("shadow") and settled_on_day(r)]
+    count = lambda items: {k: sum(1 for r in items if r.get("result") == k)
+                           for k in ("WIN", "LOSS", "BE", "TIMEOUT", "ERROR")}
+    ledger.setdefault("daily", {})[day] = {
+        "updated_at": int(time.time()),
+        "formal_settled": count(formal),
+        "shadow_settled": count(shadows),
+        "formal_active": len(live),
+        "shadow_active": len(shadow_live),
+        "sltp_compare_active": len(sltp_live)
+    }
     with open(path + ".tmp", "w", encoding="utf8") as f:
         json.dump(ledger, f, ensure_ascii=False, separators=(",", ":"))
     os.replace(path + ".tmp", path)
-
 
 def _num(v, digits=6):
     try:
@@ -862,7 +866,7 @@ def daily_report(st):
     L.append(f"\n📋 正式在追：{len(lv)}条（明细不在日报展开，系统继续跟踪）")
     if post_long(L):
         st["last_report"] = today
-        archive_daily_snapshot(today, rs, sh, lv, st.get("shadow", []), st.get("sltp_compare", []))
+        archive_daily_snapshot(today, lv, st.get("shadow", []), st.get("sltp_compare", []))
         log("DAILY_REPORT", tw, tl, te, tto, len(lv))
 
 def try_res(sym, bar, side, sl, tp, ts0, ts1):
@@ -1368,7 +1372,9 @@ def scan():
     btc_cache.clear()
     st = load_state(); archive_history(st); clean(st)
     check_live(st, False); check_live(st, True); check_live(st, True, "sltp_compare")
-    archive_history(st); save_state(st); daily_report(st)
+    archive_history(st)
+    archive_daily_snapshot(datetime.now(timezone.utc).strftime("%Y-%m-%d"), st.get("live", []), st.get("shadow", []), st.get("sltp_compare", []))
+    save_state(st); daily_report(st)
     ss = coins()
     if not ss:
         save_state(st)
