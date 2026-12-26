@@ -697,34 +697,24 @@ def post(txt):
         except Exception: time.sleep(2 * (i + 1))
     return False
 
-def post_long(lines, max_len=1500, gap=2.0):
-    # 每条飞书日报都保留“警报”，并限制单条长度。
-    prefix = "🚨 警报 日报"
-    limit = max(200, max_len - 80)
-    batches, cur, cur_len = [], [], 0
+def post_long(lines, max_len=2000, gap=2.0):
+    prefix, limit = "🚨 警报 日报", max_len - 100
+    batches, current = [], ""
     for raw in lines:
         line = str(raw)
         while len(line) > limit:
-            if cur:
-                batches.append(cur)
-                cur, cur_len = [], 0
-            batches.append([line[:limit]])
-            line = line[limit:]
-        if cur and cur_len + len(line) + 1 > limit:
-            batches.append(cur)
-            cur, cur_len = [], 0
-        if line:
-            cur.append(line)
-            cur_len += len(line) + 1
-    if cur:
-        batches.append(cur)
-    total, ok = len(batches), True
-    for idx, batch in enumerate(batches, 1):
-        msg = f"{prefix}（第{idx}/{total}批）\n" + "\n".join(batch)
-        if not post(msg):
-            ok = False
-        if idx < total:
-            time.sleep(gap)
+            if current: batches.append(current); current = ""
+            batches.append(line[:limit]); line = line[limit:]
+        if line and current and len(current) + len(line) + 1 > limit:
+            batches.append(current); current = ""
+        if line: current = current + "\n" + line if current else line
+    if current: batches.append(current)
+    ok, total = True, len(batches)
+    for i, batch in enumerate(batches, 1):
+        msg = f"{prefix}（第{i}/{total}批）\n{batch}"
+        if len(msg) > max_len: return False
+        if not post(msg): ok = False
+        if i < total: time.sleep(gap)
     return ok
 
 def clean(st):
@@ -1200,7 +1190,8 @@ def send_signal(st, s):
         st.setdefault("sent", {})[key] = int(s["sent_ts"])
         s["alert_ts"], s["be_sent"] = int(time.time() * 1000), False
         if key not in {sdk(x.get("sym",""), x.get("tf",""), x.get("dir",""), x.get("type","")) for x in st.get("live", [])}:
-            st.setdefault("live", []).append({k: s[k] for k in ("sym","tf","dir","type","entry","sl","tp","score","rr","hi","lo","sent_ts","alert_ts","be_sent") if k in s})            review_data = candles(s["sym"], TF[s["tf"]][0], TF[s["tf"]][1])
+            st.setdefault("live", []).append({k: s[k] for k in ("sym","tf","dir","type","entry","sl","tp","score","rr","hi","lo","sent_ts","alert_ts","be_sent") if k in s})
+            review_data = candles(s["sym"], TF[s["tf"]][0], TF[s["tf"]][1])
             review_start(st, s, review_data, False)
         return True
     return False
@@ -1218,7 +1209,8 @@ def managed_shadow_exit(s, f):
     last_managed_ts = int(s.get("managed_ts", s.get("sent_ts", 0)) or 0)
     fresh = f[f.ts > last_managed_ts]
     for _, r in fresh.iterrows():
-        hs = (r.l <= sl) if side == "LONG" else (r.h >= sl)        ht = (r.h >= tp) if side == "LONG" else (r.l <= tp)
+        hs = (r.l <= sl) if side == "LONG" else (r.h >= sl)
+        ht = (r.h >= tp) if side == "LONG" else (r.l <= tp)
         if hs:
             s["sl"], s["best_fav"], s["managed_ts"], s["managed_exit_ts"] = sl, best, int(r.ts), int(r.ts)
             pnl = (sl - entry) if side == "LONG" else (entry - sl)
