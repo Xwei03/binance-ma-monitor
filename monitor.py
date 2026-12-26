@@ -297,9 +297,11 @@ def h4_filter(sym):
     if body < 0.5 * a4:
         return 0
     if amp > 1.5 * a4:
-        return 1 if c > o else -1 if c < o else 0    return 0
+        return 1 if c > o else -1 if c < o else 0
+    return 0
 
 def bars_since(d, ts): return max(int(len(d[d.ts >= ts])) - 1, 0)
+
 def load_state():
     try:
         with open(STATE, encoding="utf8") as f: return json.load(f)
