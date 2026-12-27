@@ -374,13 +374,15 @@ def archive_daily_snapshot(day, live, shadow_live, sltp_live):
         json.dump(ledger, f, ensure_ascii=False, separators=(",", ":"))
     os.replace(path + ".tmp", path)
 
-def _num(v, digits=8):
-    """Round to significant digits so low-priced coins retain useful precision."""
+def _num(v, digits=None):
+    """Use significant digits for prices; preserve fixed decimal precision when requested."""
     try:
         x = float(v)
         if pd.isna(x) or not math.isfinite(x): return None
-        if x == 0: return 0.0
-        places = int(digits) - 1 - math.floor(math.log10(abs(x)))
+        if digits is None:
+            places = 7 - math.floor(math.log10(abs(x))) if x != 0 else 8
+        else:
+            places = int(digits)
         return round(x, places)
     except (TypeError, ValueError, OverflowError):
         return None
@@ -876,7 +878,7 @@ def daily_report(st):
     live_long_symbols = len({x.get("sym") for x in live_long})
     live_short_symbols = len({x.get("sym") for x in live_short})
     L.append(f"正式信号同向集中（在追笔数/币种数）：多{len(live_long)}/{live_long_symbols} 空{len(live_short)}/{live_short_symbols}")
-    if sh or st.get("shadow"):
+    if sh or st.get("shadow") or st.get("sltp_compare"):
         L.append(f"\n👻 影子单统计（大盘方向 / 低波 / 策略实验室）")
         open_sh = st.get("shadow", [])
         long_sh = [x for x in open_sh if x.get("dir") == "LONG"]
