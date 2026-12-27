@@ -835,7 +835,7 @@ def sltp_compare_summary(st):
         key = (r.get("sym"), r.get("tf"), r.get("dir"), r.get("source_type"), r.get("sig_ts"))
         grouped.setdefault(key, set()).add(r.get("type"))
     complete = sum(1 for found in grouped.values() if set(variants).issubset(found))
-    lines = [f"\\n🧪 SL/TP独立对照（累计结算；完整三组配对{complete}组）"]
+    lines = [f"\n🧪 SL/TP独立对照（累计结算；完整三组配对{complete}组）"]
     for v in variants:
         rows = [r for r in settled if r.get("type") == v]
         w = sum(1 for r in rows if r.get("result") == "WIN")
