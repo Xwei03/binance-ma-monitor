@@ -374,10 +374,14 @@ def archive_daily_snapshot(day, live, shadow_live, sltp_live):
         json.dump(ledger, f, ensure_ascii=False, separators=(",", ":"))
     os.replace(path + ".tmp", path)
 
-def _num(v, digits=6):
+def _num(v, digits=8):
+    """Round to significant digits so low-priced coins retain useful precision."""
     try:
-        if pd.isna(v) or not math.isfinite(float(v)): return None
-        return round(float(v), digits)
+        x = float(v)
+        if pd.isna(x) or not math.isfinite(x): return None
+        if x == 0: return 0.0
+        places = int(digits) - 1 - math.floor(math.log10(abs(x)))
+        return round(x, places)
     except (TypeError, ValueError, OverflowError):
         return None
 
@@ -814,13 +818,44 @@ def clean(st):
             item["tracking_lost_at"] = int(time.time())
     trim_review_records(st)
 
+def sltp_compare_summary(st):
+    """All-time settled comparison from the append-only ledger, plus current open variants."""
+    variants = ("SLTP_CURRENT", "SLTP_OPUS", "SLTP_STRUCTURE")
+    labels = {"SLTP_CURRENT": "现行", "SLTP_OPUS": "Opus", "SLTP_STRUCTURE": "优化结构"}
+    try:
+        with open("history_ledger.json", encoding="utf8") as f:
+            settled = list(json.load(f).get("settled", {}).values())
+    except (OSError, ValueError, TypeError):
+        settled = list(st.get("results", []))
+    settled = [r for r in settled if r.get("type") in variants]
+    active = st.get("sltp_compare", [])
+    active_counts = {v: sum(1 for x in active if x.get("type") == v) for v in variants}
+    grouped = {}
+    for r in settled:
+        key = (r.get("sym"), r.get("tf"), r.get("dir"), r.get("source_type"), r.get("sig_ts"))
+        grouped.setdefault(key, set()).add(r.get("type"))
+    complete = sum(1 for found in grouped.values() if set(variants).issubset(found))
+    lines = [f"\\n🧪 SL/TP独立对照（累计结算；完整三组配对{complete}组）"]
+    for v in variants:
+        rows = [r for r in settled if r.get("type") == v]
+        w = sum(1 for r in rows if r.get("result") == "WIN")
+        l = sum(1 for r in rows if r.get("result") == "LOSS")
+        be = sum(1 for r in rows if r.get("result") == "BE")
+        to = sum(1 for r in rows if r.get("result") == "TIMEOUT")
+        err = sum(1 for r in rows if r.get("result") in ("ERROR", "TRACKING_LOST"))
+        n = w + l
+        lines.append(f"  {labels[v]}：胜{w}/负{l}/保本{be}/超时{to}/异常{err} 胜率{(w/n*100) if n else 0:.0f}% 在跟{active_counts[v]}")
+    lines.append("  注：仅比较同一信号的不同止盈止损；胜率按胜/(胜+负)，样本未成熟不选优。")
+    return lines
+
+
 def daily_report(st):
     n = datetime.now(timezone.utc); today = n.strftime("%Y-%m-%d")
     if st.get("last_report") == today or n.hour >= 12: return
     cut = int(time.time()) - 86400
     rs = [r for r in st.get("results", []) if r["ts"] >= cut and not r.get("shadow")]
     sh = [r for r in st.get("results", []) if r["ts"] >= cut and r.get("shadow")]
-    L = ["宝宝巴士🚌上车就赚", "📊 每日统计（警报）"]
+    L = ["宝宝巴士🚌上车就赚", "📊 每日统计（滚动24小时，非UTC自然日）"]
     tw, tl, te, tto, tbe = 0, 0, 0, 0, 0
     combos = [(tf, t, f"{tf}{TYP[t]}") for tf in ("1H", "1D") for t in ("PREPARE_R", "PREPARE_C", "TREND_R", "TREND_C", "BREAKOUT")]
     lv = st.get("live", [])
@@ -866,6 +901,7 @@ def daily_report(st):
         sh_live = st.get("shadow", [])
         L.append(f"  影子在跟：{len(sh_live)}/{MAX_SHADOW} 条（明细不在日报展开）")
         L.append(f"  止盈止损平行对照在跟：{len(st.get('sltp_compare', []))}/1200 条（独立池，不占A-L影子容量）")
+        L.extend(sltp_compare_summary(st))
     for title, sub_list, sort_key in [("🏆 止盈明细（{}条，按分数降序）：", [r for r in rs if r["result"]=="WIN" and "mfe" in r], lambda x:-x.get("score",0)),
                                       ("⏰ 超时明细（{}条，按止盈进度降序）：", [r for r in rs if r["result"]=="TIMEOUT" and "mfe" in r], lambda x:-x.get("mfe_pct",0)),
                                       ("📋 止损明细（{}条，按止盈进度降序，止盈=100%）：", [r for r in rs if r["result"]=="LOSS" and "mfe" in r], lambda x:-x.get("mfe_pct",0))]:
