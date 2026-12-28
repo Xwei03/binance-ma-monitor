@@ -485,8 +485,9 @@ def review_diagnostics(d, signal_ts, timeframe="1H"):
         h4["bias"] = ["UP" if q.c > q.ema50 and q.ema20 > q.ema50 else "DOWN" if q.c < q.ema50 and q.ema20 < q.ema50 else "FLAT" for _, q in h4.iterrows()]
         day_bucket = (x.ts // 86400000).astype("int64")
         day = x.assign(bucket=day_bucket).groupby("bucket").agg(c=("c", "last"))
-        day["ema20"], day["ema50"] = ema(day.c, 20), ema(day.c, 50)
-        day["bias"] = ["UP" if q.c > q.ema50 and q.ema20 > q.ema50 else "DOWN" if q.c < q.ema50 and q.ema20 < q.ema50 else "FLAT" for _, q in day.iterrows()]
+        # 1H history spans about 12 days; use a short daily EMA pair so daily context is measurable without extra API calls.
+        day["ema5"], day["ema10"] = ema(day.c, 5), ema(day.c, 10)
+        day["bias"] = ["UP" if q.c > q.ema10 and q.ema5 > q.ema10 else "DOWN" if q.c < q.ema10 and q.ema5 < q.ema10 else "FLAT" for _, q in day.iterrows()]
         for i, ts in enumerate(x.ts):
             completed4 = int(ts // 14400000) - (0 if (int(ts) + 3600000) % 14400000 == 0 else 1)
             eligible4 = h4[h4.index <= completed4]
