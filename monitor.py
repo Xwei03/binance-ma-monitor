@@ -1001,7 +1001,7 @@ def daily_report(st):
     live_short_symbols = len({x.get("sym") for x in live_short})
     L.append(f"正式信号同向集中（在追笔数/币种数）：多{len(live_long)}/{live_long_symbols} 空{len(live_short)}/{live_short_symbols}")
     if sh or st.get("shadow") or st.get("sltp_compare"):
-        L.append(f"\n👻 影子单统计（大盘方向 / 低波 / 策略实验室）")
+        L.append(f"\n👻 影子单统计（大盘方向 / 低波 / 策略实验室A-M）")
         open_sh = st.get("shadow", [])
         long_sh = [x for x in open_sh if x.get("dir") == "LONG"]
         short_sh = [x for x in open_sh if x.get("dir") == "SHORT"]
@@ -1021,7 +1021,7 @@ def daily_report(st):
                 t_open = datetime.fromtimestamp((r.get("alert_ts") or r.get("sig_ts"))/1000, BJ_TZ).strftime("%m-%d %H:%M") if (r.get("alert_ts") or r.get("sig_ts")) else ""
                 t_close = datetime.fromtimestamp(r["rec_ts"]/1000, BJ_TZ).strftime("%m-%d %H:%M") if r.get("rec_ts") else ""
                 mae = f" 险情{r.get('mae_pct',0):.0f}%" if "mae_pct" in r else ""
-                L.append(f"    {r['tf']}{TYP.get(r['type'],r['type'])} {r['sym'].replace('-USDT-SWAP','')} {DIR.get(r.get('dir',''),'?')} 分{r.get('score',0)} 入{_price(r.get('entry',0))} 损{_price(r.get('orig_sl', r.get('sl',0)))} 盈{_price(r.get('tp',0))} 影子组[{k}] MFE={r.get('mfe',0):.2f}% 进度{r.get('mfe_pct',0):.0f}%{mae} 开:{t_open} {'超时:' if r['result']=='TIMEOUT' else '平:'}{t_close}")
+                L.append(f"    {r['tf']}{TYP.get(r['type'],r['type'])} {r['sym'].replace('-USDT-SWAP','')} {DIR.get(r.get('dir',''),'?')} 入{_price(r.get('entry',0))} 损{_price(r.get('orig_sl', r.get('sl',0)))} 盈{_price(r.get('tp',0))} 影子组[{k}] MFE={r.get('mfe',0):.2f}% 进度{r.get('mfe_pct',0):.0f}%{mae} 开:{t_open} {'超时:' if r['result']=='TIMEOUT' else '平:'}{t_close}")
         sh_live = st.get("shadow", [])
         L.append(f"  影子在跟：{len(sh_live)}/{MAX_SHADOW} 条（明细不在日报展开）")
         L.append(f"  止盈止损平行对照在跟：{len(st.get('sltp_compare', []))}/1200 条（独立池，不占A-L影子容量）")
