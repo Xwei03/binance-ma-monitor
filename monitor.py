@@ -305,7 +305,7 @@ def bars_since(d, ts): return max(int(len(d[d.ts >= ts])) - 1, 0)
 def load_state():
     try:
         with open(STATE, encoding="utf8") as f: return json.load(f)
-    except Exception: return {"sent":{}, "cool":{}, "live":[], "results":[], "shadow":[], "shadow_cool":{}, "sltp_compare":[], "sltp_cool":{}, "last_report":""}
+    except Exception: return {"sent":{}, "cool":{}, "live":[], "results":[], "shadow":[], "shadow_cool":{}, "sltp_compare":[], "sltp_cool":{}, "score_observations":{}, "last_report":""}
 
 def save_state(st):
     with open(STATE + ".tmp", "w", encoding="utf8") as f: json.dump(st, f, ensure_ascii=False)
@@ -587,6 +587,43 @@ def review_diagnostics(d, signal_ts, timeframe="1H"):
         "recent_candles": recent
     }
 
+
+def record_score_observation(st, sym, tf, d):
+    """Store both directional Opus-style scores for every scanned closed candle, including sub-threshold candidates."""
+    if d is None or len(d) < 30:
+        return
+    sig_ts = int(d.ts.iloc[-1])
+    diag_key = (sym, tf, sig_ts)
+    diagnostics = review_diag_cache.get(diag_key)
+    if diagnostics is None:
+        diagnostics = review_diagnostics(d, sig_ts, tf)
+        if len(review_diag_cache) > 2000:
+            review_diag_cache.clear()
+        review_diag_cache[diag_key] = diagnostics
+    scores = diagnostics.get("scores") or {}
+    if not scores:
+        return
+    key = f"{sym}|{tf}|{sig_ts}"
+    obs = st.setdefault("score_observations", {})
+    if key not in obs:
+        obs[key] = {
+            "key": key, "sym": sym, "tf": tf, "signal_ts": sig_ts,
+            "long_score": int(scores.get("long", 0)),
+            "short_score": int(scores.get("short", 0)),
+            "long_factors": scores.get("long_factors", {}),
+            "short_factors": scores.get("short_factors", {}),
+            "market_regime": (diagnostics.get("trend") or {}).get("market_regime"),
+            "htf_4h_bias": (diagnostics.get("trend") or {}).get("htf_4h_bias"),
+            "rsi14": (diagnostics.get("momentum") or {}).get("rsi14"),
+            "adx14": (diagnostics.get("strength") or {}).get("adx14"),
+            "relative_volume20": (diagnostics.get("volume_volatility") or {}).get("relative_volume20")
+        }
+    if len(obs) > 50000:
+        oldest = sorted(obs, key=lambda k: int(obs[k].get("signal_ts", 0)))[:len(obs)-50000]
+        for k in oldest:
+            obs.pop(k, None)
+
+
 def review_pack(d):
     e20, e60, e120, a14 = ema(d.c, 20), ema(d.c, 60), ema(d.c, 120), atr(d)
     rows = []
@@ -655,6 +692,9 @@ def review_start(st, s, d, is_shadow=False, reasons=None):
         "created_at": int(time.time()), "entry": float(s.get("entry", 0)),
         "sl": float(s.get("sl", 0)), "tp": float(s.get("tp", 0)),
         "rr": float(s.get("rr", 0) or 0), "status": "ACTIVE",
+        "opus_score": int((diagnostics.get("scores") or {}).get("long" if s.get("dir") == "LONG" else "short", 0)),
+        "opus_factors": (diagnostics.get("scores") or {}).get("long_factors" if s.get("dir") == "LONG" else "short_factors", {}),
+        "score_key": f"{s['sym']}|{s['tf']}|{sig_ts}",
         "diagnostics": diagnostics,
         "pre": pre_rows, "post": post_rows
     })
@@ -693,7 +733,9 @@ def write_review_export(st):
         "format": "okx_usdt_swap_kline_review_v2",
         "updated_at": int(time.time()),
         "description": "Up to 100 closed candles at or before signal_ts in pre; only candles after signal_ts in post; OHLCV, EMA20/60/120 and ATR14. Each new record includes signal-time diagnostics: candle anatomy, EMA20/50/200, RSI, MACD, ADX/DI, relative volume, ATR percentile, confirmed BOS structure, 4H bias from closed 1H bars, UTC VWAP/previous-day levels, five-factor descriptive scores, and the last five closed candles. Diagnostics do not create or filter live signals.",
-        "records": st.get("kline_review", [])
+        "records": st.get("kline_review", []),
+        "score_observations": list(st.get("score_observations", {}).values()),
+        "score_observations_note": "Both directional five-factor scores are recorded for every scanned closed candle, including scores below candidate thresholds. These are research observations, not live triggers."
     }
     with open("kline_review_export.json.tmp", "w", encoding="utf8") as f:
         json.dump(payload, f, ensure_ascii=False, separators=(",", ":"))
@@ -740,7 +782,10 @@ def rec_shadow(st, sym, tf, side, typ, p, sl, tp, reasons, d, score):
     if key in cool and bars_since(d, int(cool[key])) < 12: return
     if abs(p - sl) < 1e-12 or abs(p - tp) < 1e-12: return
     a_now = atr(d).iloc[-1]
-    shadow = {"sym": sym, "tf": tf, "dir": side, "type": typ, "reasons": list(reasons), "entry": float(p), "sl": float(sl), "tp": float(tp), "orig_sl": float(sl), "score": int(score), "ts": int(time.time()), "sent_ts": int(d.ts.iloc[-1]), "a": float(a_now) if not pd.isna(a_now) else 0.0}
+    sig_ts = int(d.ts.iloc[-1])
+    diag = review_diag_cache.get((sym, tf, sig_ts)) or review_diagnostics(d, sig_ts, tf)
+    ds = diag.get("scores") or {}
+    shadow = {"sym": sym, "tf": tf, "dir": side, "type": typ, "reasons": list(reasons), "entry": float(p), "sl": float(sl), "tp": float(tp), "orig_sl": float(sl), "score": int(score), "opus_score": int(ds.get("long" if side == "LONG" else "short", 0)), "opus_factors": ds.get("long_factors" if side == "LONG" else "short_factors", {}), "score_key": f"{sym}|{tf}|{sig_ts}", "ts": int(time.time()), "sent_ts": sig_ts, "a": float(a_now) if not pd.isna(a_now) else 0.0}
     st.setdefault("shadow", []).append(shadow)
     review_start(st, shadow, d, True, reasons)
     cool[key] = int(d.ts.iloc[-1])
@@ -1454,6 +1499,8 @@ def scan():
                 dd = candles(sym, bar, n)
                 if dd is None:
                     continue
+                # Record both long/short scores for every scanned closed candle, even when no existing strategy signal fires.
+                record_score_observation(st, sym, tf, dd)
                 # 影子单三：策略实验室 A-F；独立于正式信号，直接使用同一批 OKX K线。
                 try:
                     strategy_lab_shadow(st, sym, tf, dd)
