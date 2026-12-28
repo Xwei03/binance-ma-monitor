@@ -601,7 +601,7 @@ def record_score_observation(st, sym, tf, d):
             review_diag_cache.clear()
         review_diag_cache[diag_key] = diagnostics
     scores = diagnostics.get("scores") or {}
-    if not scores or max(int(scores.get("long", 0)), int(scores.get("short", 0))) < 60:
+    if not scores:
         return
     key = f"{sym}|{tf}|{sig_ts}"
     obs = st.setdefault("score_observations", {})
@@ -799,9 +799,15 @@ def rec_sltp_compare(st, sym, tf, side, variant, entry, sl, tp, tp2, reasons, d,
     cool = st.setdefault("sltp_cool", {})
     cool_key = f"{sym}|{tf}|{side}|{variant}"
     if cool_key in cool and bars_since(d, int(cool[cool_key])) < 12: return
+    diag = review_diag_cache.get((sym, tf, sig_ts)) or review_diagnostics(d, sig_ts, tf)
+    ds = diag.get("scores") or {}
+    side_key = "long" if side == "LONG" else "short"
+    factor_key = side_key + "_factors"
     item = {"sym":sym, "tf":tf, "dir":side, "type":variant, "source_type":signal_type,
             "reasons":list(reasons), "entry":float(entry), "sl":float(sl), "orig_sl":float(sl),
             "tp":float(tp), "tp2":float(tp2) if tp2 else None, "score":int(score),
+            "opus_score":int(ds.get(side_key, 0)), "opus_factors":ds.get(factor_key, {}),
+            "score_key":f"{sym}|{tf}|{sig_ts}",
             "ts":int(time.time()), "sent_ts":sig_ts, "a":float(atr(d).iloc[-1]),
             "compare_key":key}
     st.setdefault("sltp_compare", []).append(item)
@@ -1423,8 +1429,9 @@ def check_live(st, is_shadow=False, pool_name=None):
                 st.setdefault("results", []).append({
                     "sym": s.get("sym"), "tf": tf, "dir": s.get("dir"), "type": s.get("type"),
                     "result": "ERROR", "ts": int(time.time()), "rec_ts": int(time.time() * 1000),
-                    "score": s.get("score", 0), "sig_ts": s.get("sent_ts"),
-                    "entry": s.get("entry"), "sl": s.get("sl"), "tp": s.get("tp"),
+                    "score": s.get("score", 0), "opus_score": s.get("opus_score", 0),
+                    "opus_factors": s.get("opus_factors", {}), "score_key": s.get("score_key"),
+                    "sig_ts": s.get("sent_ts"), "entry": s.get("entry"), "sl": s.get("sl"), "tp": s.get("tp"),
                     "shadow": True, "reasons": s.get("reasons", [])
                 })
             else:
@@ -1462,7 +1469,10 @@ def check_live(st, is_shadow=False, pool_name=None):
                 _mae_p = (max(0.0, ent - f.l.min()) if side == "LONG" else max(0.0, f.h.max() - ent)) if _risk > 0 else 0
                 st.setdefault("results", []).append({
                     "sym": s["sym"], "tf": tf, "dir": side, "type": typ, "result": res_status if res_status in ("LOSS", "WIN", "BE") else "TIMEOUT",
-                    "ts": int(time.time()), "rec_ts": int(time.time()*1000), "score": s.get("score",0), "alert_ts": s.get("alert_ts"), "sig_ts": s.get("sent_ts"),
+                    "ts": int(time.time()), "rec_ts": int(time.time()*1000), "score": s.get("score",0),
+                    "opus_score": s.get("opus_score",0), "opus_factors": s.get("opus_factors",{}),
+                    "score_key": s.get("score_key") or (str(s.get("sym")) + "|" + str(tf) + "|" + str(s.get("sent_ts"))),
+                    "alert_ts": s.get("alert_ts"), "sig_ts": s.get("sent_ts"),
                     "entry": s.get("entry",0), "sl": s.get("sl",0), "orig_sl": s.get("orig_sl", s.get("sl",0)), "tp": tp, "tp2": s.get("tp2"), "source_type": s.get("source_type"), "mfe": round(mfe*100,2),
                     "tp2_mfe_pct": round(max(0.0, ((f.h.max() - ent) if side == "LONG" else (ent - f.l.min())) / abs(float(s.get("tp2")) - ent) * 100), 1) if s.get("tp2") and ent else None,
                     "mfe_pct": round(min(mfe_pct,1.0)*100,1), "mae": round((_mae_p / ent if ent else 0)*100,2), "mae_pct": round(min(_mae_p / _risk, 1.0)*100,1) if _risk>0 else 0,
