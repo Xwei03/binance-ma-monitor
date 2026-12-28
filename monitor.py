@@ -387,6 +387,17 @@ def _num(v, digits=None):
     except (TypeError, ValueError, OverflowError):
         return None
 
+def _price(v):
+    """Format exchange prices as plain decimals, never scientific notation."""
+    try:
+        x = float(v)
+        if not math.isfinite(x): return "-"
+        if x == 0: return "0"
+        places = min(18, max(0, 14 - math.floor(math.log10(abs(x)))))
+        return f"{x:.{places}f}".rstrip("0").rstrip(".")
+    except (TypeError, ValueError, OverflowError):
+        return "-"
+
 def review_diagnostics(d, signal_ts, timeframe="1H"):
     """Closed-candle diagnostics only; descriptive fields, never used to create live signals."""
     if d is None or len(d) < 30: return {}
@@ -899,7 +910,7 @@ def daily_report(st):
                 t_open = datetime.fromtimestamp((r.get("alert_ts") or r.get("sig_ts"))/1000, BJ_TZ).strftime("%m-%d %H:%M") if (r.get("alert_ts") or r.get("sig_ts")) else ""
                 t_close = datetime.fromtimestamp(r["rec_ts"]/1000, BJ_TZ).strftime("%m-%d %H:%M") if r.get("rec_ts") else ""
                 mae = f" 险情{r.get('mae_pct',0):.0f}%" if "mae_pct" in r else ""
-                L.append(f"    {r['tf']}{TYP.get(r['type'],r['type'])} {r['sym'].replace('-USDT-SWAP','')} {DIR.get(r.get('dir',''),'?')} 分{r.get('score',0)} 入{r.get('entry',0):.8g} 损{r.get('orig_sl', r.get('sl',0)):.8g} 盈{r.get('tp',0):.8g} 影子组[{k}] MFE={r.get('mfe',0):.2f}% 进度{r.get('mfe_pct',0):.0f}%{mae} 开:{t_open} {'超时:' if r['result']=='TIMEOUT' else '平:'}{t_close}")
+                L.append(f"    {r['tf']}{TYP.get(r['type'],r['type'])} {r['sym'].replace('-USDT-SWAP','')} {DIR.get(r.get('dir',''),'?')} 分{r.get('score',0)} 入{_price(r.get('entry',0))} 损{_price(r.get('orig_sl', r.get('sl',0)))} 盈{_price(r.get('tp',0))} 影子组[{k}] MFE={r.get('mfe',0):.2f}% 进度{r.get('mfe_pct',0):.0f}%{mae} 开:{t_open} {'超时:' if r['result']=='TIMEOUT' else '平:'}{t_close}")
         sh_live = st.get("shadow", [])
         L.append(f"  影子在跟：{len(sh_live)}/{MAX_SHADOW} 条（明细不在日报展开）")
         L.append(f"  止盈止损平行对照在跟：{len(st.get('sltp_compare', []))}/1200 条（独立池，不占A-L影子容量）")
@@ -914,7 +925,7 @@ def daily_report(st):
                 t_str = datetime.fromtimestamp((r.get("alert_ts") or r.get("sig_ts"))/1000, BJ_TZ).strftime("%m-%d %H:%M") if (r.get("alert_ts") or r.get("sig_ts")) else ""
                 tail = f"扫损{datetime.fromtimestamp(r['rec_ts']/1000,BJ_TZ).strftime('%m-%d %H:%M')}" if r["result"]=="LOSS" and r.get("rec_ts") else (f"超时{datetime.fromtimestamp(r['rec_ts']/1000,BJ_TZ).strftime('%m-%d %H:%M')}" if r["result"]=="TIMEOUT" and r.get("rec_ts") else "")
                 mae_str = f" 险情{r.get('mae_pct',0):.0f}%" if "mae_pct" in r else ""
-                L.append(f"  {r['tf']}{TYP.get(r['type'],r['type'])} {r['sym'].replace('-USDT-SWAP','')} {DIR.get(r.get('dir',''),'?')} 分数{r.get('score',0)} 入场{r.get('entry',0):.8g} 止损{r.get('sl',0):.8g} 止盈{r.get('tp',0):.8g} MFE={r.get('mfe',0):.2f}% 进度{r.get('mfe_pct',0):.0f}%{mae_str} 开仓{t_str} {tail}")
+                L.append(f"  {r['tf']}{TYP.get(r['type'],r['type'])} {r['sym'].replace('-USDT-SWAP','')} {DIR.get(r.get('dir',''),'?')} 分数{r.get('score',0)} 入场{_price(r.get('entry',0))} 止损{_price(r.get('sl',0))} 止盈{_price(r.get('tp',0))} MFE={r.get('mfe',0):.2f}% 进度{r.get('mfe_pct',0):.0f}%{mae_str} 开仓{t_str} {tail}")
     L.append(f"\n📋 正式在追：{len(lv)}条（明细不在日报展开，系统继续跟踪）")
     if post_long(L):
         st["last_report"] = today
@@ -1288,7 +1299,7 @@ def send_signal(st, s):
         log(f"[INVALID_SIGNAL] blocked {s.get('sym')} {s.get('tf')} {s.get('dir')} entry={s.get('entry')} sl={s.get('sl')} tp={s.get('tp')}")
         return False
     t = TYP.get(s["type"], s["type"])
-    txt = f"宝宝巴士🚌上车就赚\n🚨 警报 {t}  {CN[s['tf']]}  {s['sym']}\n{DIR[s['dir']]}  {TYP.get(s['type'], s['type'])}  分数{s['score']}  盈亏比{s['rr']:.2f}\n入场{s['entry']:.8g}  止损{s['sl']:.8g}  止盈{s['tp']:.8g}\n{now_bj().strftime('%Y-%m-%d %H:%M:%S')}"
+    txt = f"宝宝巴士🚌上车就赚\n🚨 警报 {t}  {CN[s['tf']]}  {s['sym']}\n{DIR[s['dir']]}  {TYP.get(s['type'], s['type'])}  分数{s['score']}  盈亏比{s['rr']:.2f}\n入场{_price(s['entry'])}  止损{_price(s['sl'])}  止盈{_price(s['tp'])}\n{now_bj().strftime('%Y-%m-%d %H:%M:%S')}"
     if post(txt):
         key = sdk(s["sym"], s["tf"], s["dir"], s["type"])
         st.setdefault("sent", {})[key] = int(s["sent_ts"])
