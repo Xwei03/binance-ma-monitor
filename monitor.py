@@ -1689,17 +1689,7 @@ def scan():
                     if not (key in st.get("cool", {}) and bars_since(dd, int(st["cool"][key])) < COOL_BARS):
                         s["sent_ts"] = int(dd.ts.iloc[-1])
                         hits.append(s)
-                # 2. 影子系统A：大盘方向过滤版（只记录与明确BTC方向相同的信号）
-                dir_match = False
-                if btc_dir == "LONG" and s["dir"] == "LONG": dir_match = True
-                if btc_dir == "SHORT" and s["dir"] == "SHORT": dir_match = True
-                if dir_match:
-                    if not shadow_exists(st, sym, tf, side=s["dir"], reason="大盘方向过滤版"):
-                        rec_shadow(st, sym, tf, s["dir"], s["type"], s["entry"], s["sl"], s["tp"], ["大盘方向过滤版"], dd, s["score"])
-                # 3. 影子系统B：低波禁发版（BTC处于LOW时不记录通过信号）
-                if vol_status != "LOW":
-                    if not shadow_exists(st, sym, tf, side=s["dir"], reason="低波禁发版"):
-                        rec_shadow(st, sym, tf, s["dir"], s["type"], s["entry"], s["sl"], s["tp"], ["低波禁发版"], dd, s["score"])
+                # 已停用：大盘方向过滤版、低波禁发版。保留历史记录与未结算单跟踪。
             except Exception as e: log(f"[SCAN] {sym} {tf} {type(e).__name__} {e}")
         hits.sort(key=lambda x: -x["score"])
         cnt = 0
