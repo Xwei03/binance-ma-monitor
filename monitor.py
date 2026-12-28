@@ -474,22 +474,25 @@ def review_diagnostics(d, signal_ts, timeframe="1H"):
         else:
             bos_events.append("NONE")
 
-    # Build closed 4H candles from already-closed 1H bars; no extra API calls.
-    htf_bias = ["N/A"] * len(x)
-    if len(x) > 0 and int(x.ts.iloc[-1] - x.ts.iloc[0]) <= 20 * 86400000:
-        if len(x) > 1 and int(x.ts.iloc[1] - x.ts.iloc[0]) == 3600000:
-            bucket = (x.ts // 14400000).astype("int64")
-            completed_bucket = bucket.where(((x.ts + 3600000) % 14400000) == 0, bucket - 1)
-            h4 = x.assign(bucket=bucket).groupby("bucket").agg(
-                o=("o", "first"), h=("h", "max"), l=("l", "min"), c=("c", "last"), v=("v", "sum")
-            )
-            h4["ema50"] = ema(h4.c, 50)
-            for i, b in enumerate(completed_bucket):
-                eligible = h4[h4.index <= int(b)]
-                if len(eligible):
-                    q = eligible.iloc[-1]
-                    if pd.notna(q.ema50):
-                        htf_bias[i] = "UP" if q.c > q.ema50 else "DOWN" if q.c < q.ema50 else "FLAT"
+    # Build completed 4H and UTC-daily candles from closed 1H bars; no extra API calls.
+    htf_bias, daily_bias = ["N/A"] * len(x), ["N/A"] * len(x)
+    if len(x) > 1 and int(x.ts.iloc[1] - x.ts.iloc[0]) == 3600000:
+        bucket = (x.ts // 14400000).astype("int64")
+        h4 = x.assign(bucket=bucket).groupby("bucket").agg(
+            o=("o", "first"), h=("h", "max"), l=("l", "min"), c=("c", "last"), v=("v", "sum")
+        )
+        h4["ema20"], h4["ema50"] = ema(h4.c, 20), ema(h4.c, 50)
+        h4["bias"] = ["UP" if q.c > q.ema50 and q.ema20 > q.ema50 else "DOWN" if q.c < q.ema50 and q.ema20 < q.ema50 else "FLAT" for _, q in h4.iterrows()]
+        day_bucket = (x.ts // 86400000).astype("int64")
+        day = x.assign(bucket=day_bucket).groupby("bucket").agg(c=("c", "last"))
+        day["ema20"], day["ema50"] = ema(day.c, 20), ema(day.c, 50)
+        day["bias"] = ["UP" if q.c > q.ema50 and q.ema20 > q.ema50 else "DOWN" if q.c < q.ema50 and q.ema20 < q.ema50 else "FLAT" for _, q in day.iterrows()]
+        for i, ts in enumerate(x.ts):
+            completed4 = int(ts // 14400000) - (0 if (int(ts) + 3600000) % 14400000 == 0 else 1)
+            eligible4 = h4[h4.index <= completed4]
+            eligible_d = day[day.index < int(ts // 86400000)]
+            if len(eligible4): htf_bias[i] = str(eligible4.iloc[-1].bias)
+            if len(eligible_d): daily_bias[i] = str(eligible_d.iloc[-1].bias)
 
     def candle_info(i):
         op, hi, lo, cl = float(o.iloc[i]), float(h.iloc[i]), float(l.iloc[i]), float(c.iloc[i])
@@ -535,18 +538,58 @@ def review_diagnostics(d, signal_ts, timeframe="1H"):
     htf = htf_bias[i]
     bull_vol = ci["direction"] == "bull"
     bear_vol = ci["direction"] == "bear"
-    long_trend = (7 if e20v > e50v else 0) + (7 if e50v > e200v else 0) + (6 if c.iloc[i] > e20v else 0)
-    short_trend = (7 if e20v < e50v else 0) + (7 if e50v < e200v else 0) + (6 if c.iloc[i] < e20v else 0)
-    long_mom = (10 if pd.notna(rsi_v) and rsi_v > 50 else 0) + (5 if pd.notna(mh) and mh > 0 else 0) + (5 if pd.notna(mh) and pd.notna(mh_prev) and mh > mh_prev else 0)
-    short_mom = (10 if pd.notna(rsi_v) and rsi_v < 50 else 0) + (5 if pd.notna(mh) and mh < 0 else 0) + (5 if pd.notna(mh) and pd.notna(mh_prev) and mh < mh_prev else 0)
-    if pd.notna(rsi_v) and rsi_v >= 75: long_mom -= 6
-    if pd.notna(rsi_v) and rsi_v <= 25: short_mom -= 6
-    long_strength = (10 if pd.notna(dp) and pd.notna(dm) and dp > dm else 0) + (10 if pd.notna(ax) and ax >= 20 else 0)
-    short_strength = (10 if pd.notna(dp) and pd.notna(dm) and dm > dp else 0) + (10 if pd.notna(ax) and ax >= 20 else 0)
-    long_volume = 20 if bull_vol and rv is not None and rv >= 1.5 else 12 if bull_vol and rv is not None and rv >= 1 else 6 if bull_vol else 0
-    short_volume = 20 if bear_vol and rv is not None and rv >= 1.5 else 12 if bear_vol and rv is not None and rv >= 1 else 6 if bear_vol else 0
-    long_htf = 20 if htf == "UP" else 0 if htf == "DOWN" else 10
-    short_htf = 20 if htf == "DOWN" else 0 if htf == "UP" else 10
+    # Five 20-point pillars, split into measurable sub-factors. Directional, descriptive only.
+    e20_prev3, rsi_prev3, adx_prev3 = e20.iloc[max(0, i-3)], rsi.iloc[max(0, i-3)], adx.iloc[max(0, i-3)]
+    long_trend_parts = {"ema20_over_50":6 if e20v > e50v else 0, "ema50_over_200":6 if e50v > e200v else 0,
+                        "close_over_ema20":4 if c.iloc[i] > e20v else 0, "ema20_rising":4 if e20v > e20_prev3 else 0}
+    short_trend_parts = {"ema20_under_50":6 if e20v < e50v else 0, "ema50_under_200":6 if e50v < e200v else 0,
+                         "close_under_ema20":4 if c.iloc[i] < e20v else 0, "ema20_falling":4 if e20v < e20_prev3 else 0}
+    rsi_num = float(rsi_v) if pd.notna(rsi_v) else None
+    long_rsi = 6 if rsi_num is not None and 50 <= rsi_num <= 70 else 3 if rsi_num is not None and (45 <= rsi_num < 50 or 70 < rsi_num < 75) else 0
+    short_rsi = 6 if rsi_num is not None and 30 <= rsi_num <= 50 else 3 if rsi_num is not None and (25 < rsi_num < 30 or 50 < rsi_num <= 55) else 0
+    long_mom_parts = {"rsi_zone":long_rsi, "macd_positive":4 if pd.notna(mh) and mh > 0 else 0,
+                      "macd_hist_rising":4 if pd.notna(mh) and pd.notna(mh_prev) and mh > mh_prev else 0,
+                      "rsi_rising":3 if pd.notna(rsi_v) and pd.notna(rsi_prev3) and rsi_v > rsi_prev3 else 0,
+                      "macd_acceleration":3 if pd.notna(mh) and pd.notna(mh_prev) and mh > mh_prev else 0}
+    short_mom_parts = {"rsi_zone":short_rsi, "macd_negative":4 if pd.notna(mh) and mh < 0 else 0,
+                       "macd_hist_falling":4 if pd.notna(mh) and pd.notna(mh_prev) and mh < mh_prev else 0,
+                       "rsi_falling":3 if pd.notna(rsi_v) and pd.notna(rsi_prev3) and rsi_v < rsi_prev3 else 0,
+                       "macd_acceleration":3 if pd.notna(mh) and pd.notna(mh_prev) and mh < mh_prev else 0}
+    adx_num = float(ax) if pd.notna(ax) else None
+    adx_points = 8 if adx_num is not None and adx_num >= 25 else 6 if adx_num is not None and adx_num >= 20 else 3 if adx_num is not None and adx_num >= 15 else 0
+    adx_rising = 6 if pd.notna(ax) and pd.notna(adx_prev3) and ax > adx_prev3 else 0
+    long_strength_parts = {"adx_strength":adx_points, "di_direction":6 if pd.notna(dp) and pd.notna(dm) and dp > dm else 0, "adx_rising":adx_rising}
+    short_strength_parts = {"adx_strength":adx_points, "di_direction":6 if pd.notna(dp) and pd.notna(dm) and dm > dp else 0, "adx_rising":adx_rising}
+    rv_num = float(rv) if rv is not None else None
+    rv_points = 7 if rv_num is not None and rv_num >= 1.5 else 5 if rv_num is not None and rv_num >= 1.2 else 3 if rv_num is not None and rv_num >= 1.0 else 1 if rv_num is not None and rv_num >= .8 else 0
+    close_pos = float(ci.get("close_position_pct") or 50)
+    candle_long = 7 if bull_vol and close_pos >= 70 else 5 if bull_vol and close_pos >= 55 else 2 if bull_vol else 0
+    candle_short = 7 if bear_vol and close_pos <= 30 else 5 if bear_vol and close_pos <= 45 else 2 if bear_vol else 0
+    bos = bos_events[i]
+    long_volume_parts = {"relative_volume":rv_points, "price_volume_confirmation":candle_long,
+                         "breakout_volume_confirmation":6 if bos == "BREAK_UP" and rv_num is not None and rv_num >= 1.2 else 3 if bos == "BREAK_UP" else 0}
+    short_volume_parts = {"relative_volume":rv_points, "price_volume_confirmation":candle_short,
+                          "breakout_volume_confirmation":6 if bos == "BREAK_DOWN" and rv_num is not None and rv_num >= 1.2 else 3 if bos == "BREAK_DOWN" else 0}
+    local_bias = "UP" if e20v > e50v and c.iloc[i] > e20v else "DOWN" if e20v < e50v and c.iloc[i] < e20v else "FLAT"
+    daily = daily_bias[i]
+    if htf == "N/A":
+        long_mtf_parts = {"h1_h4_alignment":4, "h4_structure":3, "h1_daily_conflict":3}
+        short_mtf_parts = dict(long_mtf_parts)
+    else:
+        long_mtf_parts = {"h1_h4_alignment":8 if local_bias == "UP" and htf == "UP" else 0 if local_bias == "DOWN" and htf == "DOWN" else 4,
+                          "h4_structure":6 if htf == "UP" else 0 if htf == "DOWN" else 3,
+                          "h1_daily_conflict":6 if daily == "UP" else 0 if daily == "DOWN" else 3}
+        short_mtf_parts = {"h1_h4_alignment":8 if local_bias == "DOWN" and htf == "DOWN" else 0 if local_bias == "UP" and htf == "UP" else 4,
+                           "h4_structure":6 if htf == "DOWN" else 0 if htf == "UP" else 3,
+                           "h1_daily_conflict":6 if daily == "DOWN" else 0 if daily == "UP" else 3}
+    part_sum = lambda z: int(sum(z.values()))
+    long_parts = {"trend":long_trend_parts, "momentum":long_mom_parts, "strength":long_strength_parts, "volume":long_volume_parts, "multi_timeframe":long_mtf_parts}
+    short_parts = {"trend":short_trend_parts, "momentum":short_mom_parts, "strength":short_strength_parts, "volume":short_volume_parts, "multi_timeframe":short_mtf_parts}
+    long_trend, short_trend = part_sum(long_trend_parts), part_sum(short_trend_parts)
+    long_mom, short_mom = part_sum(long_mom_parts), part_sum(short_mom_parts)
+    long_strength, short_strength = part_sum(long_strength_parts), part_sum(short_strength_parts)
+    long_volume, short_volume = part_sum(long_volume_parts), part_sum(short_volume_parts)
+    long_htf, short_htf = part_sum(long_mtf_parts), part_sum(short_mtf_parts)
     atrp = atr_rank.iloc[i]
     if pd.notna(atrp) and atrp >= 90: regime = "HIGH_VOLATILITY"
     elif c.iloc[i] > e200v and e200.iloc[i] > e200.iloc[max(0,i-5)] and pd.notna(ax) and ax >= 20: regime = "TREND_UP"
@@ -581,9 +624,17 @@ def review_diagnostics(d, signal_ts, timeframe="1H"):
                    "previous_utc_day_low": _num(prev_map_l.get(day))},
         "scores": {"long": int(long_trend+long_mom+long_strength+long_volume+long_htf),
                    "short": int(short_trend+short_mom+short_strength+short_volume+short_htf),
-                   "long_factors": {"trend": int(long_trend), "momentum": int(long_mom), "strength": int(long_strength), "volume": int(long_volume), "htf": int(long_htf)},
-                   "short_factors": {"trend": int(short_trend), "momentum": int(short_mom), "strength": int(short_strength), "volume": int(short_volume), "htf": int(short_htf)},
-                   "note": "Descriptive only; not a live trigger or a change to formal strategy."},
+                   "long_factors": {"trend":int(long_trend), "momentum":int(long_mom), "strength":int(long_strength), "volume":int(long_volume), "multi_timeframe":int(long_htf)},
+                   "short_factors": {"trend":int(short_trend), "momentum":int(short_mom), "strength":int(short_strength), "volume":int(short_volume), "multi_timeframe":int(short_htf)},
+                   "long_subscores":long_parts, "short_subscores":short_parts,
+                   "note":"Five pillars, each 20 points, with directional sub-scores. Research only; not a live trigger."},
+        "score_metrics": {"ema20":_num(e20v), "ema50":_num(e50v), "ema200":_num(e200v),
+                          "ema20_slope_3":_num(e20v-e20_prev3), "rsi14":_num(rsi_v,2),
+                          "rsi14_change_3":_num(rsi_v-rsi_prev3,2) if pd.notna(rsi_v) and pd.notna(rsi_prev3) else None,
+                          "macd_hist":_num(mh), "macd_hist_prev":_num(mh_prev), "adx14":_num(ax,2),
+                          "adx14_prev3":_num(adx_prev3,2), "di_plus":_num(dp,2), "di_minus":_num(dm,2),
+                          "relative_volume20":rv, "close_position_pct":_num(close_pos,2),
+                          "bos_event":bos, "local_bias":local_bias, "h4_bias":htf, "daily_bias":daily},
         "recent_candles": recent
     }
 
@@ -612,6 +663,9 @@ def record_score_observation(st, sym, tf, d):
             "short_score": int(scores.get("short", 0)),
             "long_factors": scores.get("long_factors", {}),
             "short_factors": scores.get("short_factors", {}),
+            "long_subscores": scores.get("long_subscores", {}),
+            "short_subscores": scores.get("short_subscores", {}),
+            "score_metrics": diagnostics.get("score_metrics", {}),
             "market_regime": (diagnostics.get("trend") or {}).get("market_regime"),
             "htf_4h_bias": (diagnostics.get("trend") or {}).get("htf_4h_bias"),
             "rsi14": (diagnostics.get("momentum") or {}).get("rsi14"),
@@ -694,6 +748,8 @@ def review_start(st, s, d, is_shadow=False, reasons=None):
         "rr": float(s.get("rr", 0) or 0), "status": "ACTIVE",
         "opus_score": int((diagnostics.get("scores") or {}).get("long" if s.get("dir") == "LONG" else "short", 0)),
         "opus_factors": (diagnostics.get("scores") or {}).get("long_factors" if s.get("dir") == "LONG" else "short_factors", {}),
+        "opus_score_detail": (diagnostics.get("scores") or {}).get("long_subscores" if s.get("dir") == "LONG" else "short_subscores", {}),
+        "opus_score_metrics": diagnostics.get("score_metrics", {}),
         "score_key": f"{s['sym']}|{s['tf']}|{sig_ts}",
         "diagnostics": diagnostics,
         "pre": pre_rows, "post": post_rows
@@ -735,7 +791,7 @@ def write_review_export(st):
         "description": "Up to 100 closed candles at or before signal_ts in pre; only candles after signal_ts in post; OHLCV, EMA20/60/120 and ATR14. Each new record includes signal-time diagnostics: candle anatomy, EMA20/50/200, RSI, MACD, ADX/DI, relative volume, ATR percentile, confirmed BOS structure, 4H bias from closed 1H bars, UTC VWAP/previous-day levels, five-factor descriptive scores, and the last five closed candles. Diagnostics do not create or filter live signals.",
         "records": st.get("kline_review", []),
         "score_observations": list(st.get("score_observations", {}).values()),
-        "score_observations_note": "Both directional five-factor scores are recorded for every scanned closed candle, including scores below candidate thresholds. These are research observations, not live triggers."
+        "score_observations_note": "Both directional five-pillar scores, each pillar's sub-scores, and raw indicator metrics are recorded for every scanned closed candle including sub-60 observations. Scores are research only, not live triggers."
     }
     with open("kline_review_export.json.tmp", "w", encoding="utf8") as f:
         json.dump(payload, f, ensure_ascii=False, separators=(",", ":"))
@@ -785,7 +841,7 @@ def rec_shadow(st, sym, tf, side, typ, p, sl, tp, reasons, d, score):
     sig_ts = int(d.ts.iloc[-1])
     diag = review_diag_cache.get((sym, tf, sig_ts)) or review_diagnostics(d, sig_ts, tf)
     ds = diag.get("scores") or {}
-    shadow = {"sym": sym, "tf": tf, "dir": side, "type": typ, "reasons": list(reasons), "entry": float(p), "sl": float(sl), "tp": float(tp), "orig_sl": float(sl), "score": int(score), "opus_score": int(ds.get("long" if side == "LONG" else "short", 0)), "opus_factors": ds.get("long_factors" if side == "LONG" else "short_factors", {}), "score_key": f"{sym}|{tf}|{sig_ts}", "ts": int(time.time()), "sent_ts": sig_ts, "a": float(a_now) if not pd.isna(a_now) else 0.0}
+    shadow = {"sym": sym, "tf": tf, "dir": side, "type": typ, "reasons": list(reasons), "entry": float(p), "sl": float(sl), "tp": float(tp), "orig_sl": float(sl), "score": int(score), "opus_score": int(ds.get("long" if side == "LONG" else "short", 0)), "opus_factors": ds.get("long_factors" if side == "LONG" else "short_factors", {}), "opus_score_detail": diag.get("scores", {}).get("long_subscores" if side == "LONG" else "short_subscores", {}), "opus_score_metrics": diag.get("score_metrics", {}), "score_key": f"{sym}|{tf}|{sig_ts}", "ts": int(time.time()), "sent_ts": sig_ts, "a": float(a_now) if not pd.isna(a_now) else 0.0}
     st.setdefault("shadow", []).append(shadow)
     review_start(st, shadow, d, True, reasons)
     cool[key] = int(d.ts.iloc[-1])
@@ -807,6 +863,7 @@ def rec_sltp_compare(st, sym, tf, side, variant, entry, sl, tp, tp2, reasons, d,
             "reasons":list(reasons), "entry":float(entry), "sl":float(sl), "orig_sl":float(sl),
             "tp":float(tp), "tp2":float(tp2) if tp2 else None, "score":int(score),
             "opus_score":int(ds.get(side_key, 0)), "opus_factors":ds.get(factor_key, {}),
+            "opus_score_detail":ds.get(side_key + "_subscores", {}), "opus_score_metrics":diag.get("score_metrics", {}),
             "score_key":f"{sym}|{tf}|{sig_ts}",
             "ts":int(time.time()), "sent_ts":sig_ts, "a":float(atr(d).iloc[-1]),
             "compare_key":key}
@@ -1430,7 +1487,7 @@ def check_live(st, is_shadow=False, pool_name=None):
                     "sym": s.get("sym"), "tf": tf, "dir": s.get("dir"), "type": s.get("type"),
                     "result": "ERROR", "ts": int(time.time()), "rec_ts": int(time.time() * 1000),
                     "score": s.get("score", 0), "opus_score": s.get("opus_score", 0),
-                    "opus_factors": s.get("opus_factors", {}), "score_key": s.get("score_key"),
+                    "opus_factors": s.get("opus_factors", {}), "opus_score_detail": s.get("opus_score_detail", {}), "opus_score_metrics": s.get("opus_score_metrics", {}), "score_key": s.get("score_key"),
                     "sig_ts": s.get("sent_ts"), "entry": s.get("entry"), "sl": s.get("sl"), "tp": s.get("tp"),
                     "shadow": True, "reasons": s.get("reasons", [])
                 })
@@ -1470,7 +1527,7 @@ def check_live(st, is_shadow=False, pool_name=None):
                 st.setdefault("results", []).append({
                     "sym": s["sym"], "tf": tf, "dir": side, "type": typ, "result": res_status if res_status in ("LOSS", "WIN", "BE") else "TIMEOUT",
                     "ts": int(time.time()), "rec_ts": int(time.time()*1000), "score": s.get("score",0),
-                    "opus_score": s.get("opus_score",0), "opus_factors": s.get("opus_factors",{}),
+                    "opus_score": s.get("opus_score",0), "opus_factors": s.get("opus_factors",{}), "opus_score_detail": s.get("opus_score_detail",{}), "opus_score_metrics": s.get("opus_score_metrics",{}),
                     "score_key": s.get("score_key") or (str(s.get("sym")) + "|" + str(tf) + "|" + str(s.get("sent_ts"))),
                     "alert_ts": s.get("alert_ts"), "sig_ts": s.get("sent_ts"),
                     "entry": s.get("entry",0), "sl": s.get("sl",0), "orig_sl": s.get("orig_sl", s.get("sl",0)), "tp": tp, "tp2": s.get("tp2"), "source_type": s.get("source_type"), "mfe": round(mfe*100,2),
