@@ -39,6 +39,7 @@ TYP = {
     "LAB_J": "实验室J假突破趋势确认",
     "LAB_K": "实验室K趋势突破位置量能过滤",
     "LAB_L": "实验室L最大止损距离过滤",
+    "LAB_M": "实验室M Opus完整规则版",
     "SLTP_CURRENT": "止盈止损对照-现行",
     "SLTP_OPUS": "止盈止损对照-Opus",
     "SLTP_STRUCTURE": "止盈止损对照-优化结构"
@@ -831,18 +832,19 @@ def rec(st, s, r, mfe=None, mfe_pct=None, mae=None, mae_pct=None):
     if mae_pct is not None: e["mae_pct"] = round(min(float(mae_pct), 1.0) * 100, 1)
     st.setdefault("results", []).append(e)
 
-def rec_shadow(st, sym, tf, side, typ, p, sl, tp, reasons, d, score):
+def rec_shadow(st, sym, tf, side, typ, p, sl, tp, reasons, d, score, tp2=None):
     if len(st.get("shadow", [])) >= MAX_SHADOW: return
     if not valid_trade_levels(side, p, sl, tp): return
     key = f"{sym}|{tf}|{side}|{typ}|{','.join(sorted(reasons))}"
     cool = st.setdefault("shadow_cool", {})
     if key in cool and bars_since(d, int(cool[key])) < 12: return
     if abs(p - sl) < 1e-12 or abs(p - tp) < 1e-12: return
+    if tp2 is not None and not ((tp2 > tp > p) if side == "LONG" else (tp2 < tp < p)): return
     a_now = atr(d).iloc[-1]
     sig_ts = int(d.ts.iloc[-1])
     diag = review_diag_cache.get((sym, tf, sig_ts)) or review_diagnostics(d, sig_ts, tf)
     ds = diag.get("scores") or {}
-    shadow = {"sym": sym, "tf": tf, "dir": side, "type": typ, "reasons": list(reasons), "entry": float(p), "sl": float(sl), "tp": float(tp), "orig_sl": float(sl), "score": int(score), "opus_score": int(ds.get("long" if side == "LONG" else "short", 0)), "opus_factors": ds.get("long_factors" if side == "LONG" else "short_factors", {}), "opus_score_detail": diag.get("scores", {}).get("long_subscores" if side == "LONG" else "short_subscores", {}), "opus_score_metrics": diag.get("score_metrics", {}), "score_key": f"{sym}|{tf}|{sig_ts}", "ts": int(time.time()), "sent_ts": sig_ts, "a": float(a_now) if not pd.isna(a_now) else 0.0}
+    shadow = {"sym": sym, "tf": tf, "dir": side, "type": typ, "reasons": list(reasons), "entry": float(p), "sl": float(sl), "tp": float(tp), "tp2": float(tp2) if tp2 is not None else None, "orig_sl": float(sl), "score": int(score), "opus_score": int(ds.get("long" if side == "LONG" else "short", 0)), "opus_factors": ds.get("long_factors" if side == "LONG" else "short_factors", {}), "opus_score_detail": diag.get("scores", {}).get("long_subscores" if side == "LONG" else "short_subscores", {}), "opus_score_metrics": diag.get("score_metrics", {}), "score_key": f"{sym}|{tf}|{sig_ts}", "ts": int(time.time()), "sent_ts": sig_ts, "a": float(a_now) if not pd.isna(a_now) else 0.0}
     st.setdefault("shadow", []).append(shadow)
     review_start(st, shadow, d, True, reasons)
     cool[key] = int(d.ts.iloc[-1])
@@ -1191,6 +1193,57 @@ def signal(d, tf, sym, st, sl_type="2k"):
     p, n = prepare(d, tf, sym, st, sl_type), normal(d, tf, sym, st, sl_type)
     if p and n: return p if p["score"] >= n["score"] else n
     return p or n
+
+def opus_full_shadow(st, sym, tf, d):
+    """Independent M shadow: deterministic Opus-style five-pillar rules, no AI/API calls."""
+    if d is None or len(d) < 210:
+        return
+    sig_ts = int(d.ts.iloc[-1])
+    diag = review_diag_cache.get((sym, tf, sig_ts))
+    if diag is None:
+        diag = review_diagnostics(d, sig_ts, tf)
+        review_diag_cache[(sym, tf, sig_ts)] = diag
+    scores = diag.get("scores") or {}
+    if not scores:
+        return
+    long_score, short_score = int(scores.get("long", 0)), int(scores.get("short", 0))
+    # Trigger only on a fresh cross through 70, not every candle that remains above it.
+    prev_d = d.iloc[:-1].reset_index(drop=True)
+    if len(prev_d) < 210:
+        return
+    prev_diag = review_diagnostics(prev_d, int(prev_d.ts.iloc[-1]), tf)
+    prev_scores = prev_diag.get("scores") or {}
+    prev_long, prev_short = int(prev_scores.get("long", 0)), int(prev_scores.get("short", 0))
+    candidates = []
+    if long_score >= 70 and prev_long < 70 and long_score > short_score:
+        candidates.append(("LONG", long_score))
+    if short_score >= 70 and prev_short < 70 and short_score > long_score:
+        candidates.append(("SHORT", short_score))
+    if not candidates:
+        return
+    regime = (diag.get("trend") or {}).get("market_regime", "RANGE")
+    # Reject only a signal that directly opposes the diagnosed trend regime.
+    candidates = [(side, score) for side, score in candidates
+                  if not ((regime == "TREND_UP" and side == "SHORT")
+                          or (regime == "TREND_DOWN" and side == "LONG"))]
+    if not candidates:
+        return
+    side, score = candidates[0]
+    reason = "策略实验室-M Opus完整规则版"
+    if shadow_exists(st, sym, tf, side=side, reason=reason):
+        return
+    entry = float(d.c.iloc[-1])
+    atr_now = float(atr(d).iloc[-1])
+    if not math.isfinite(atr_now) or atr_now <= 0:
+        return
+    risk = 1.5 * atr_now
+    sl = entry - risk if side == "LONG" else entry + risk
+    tp1 = entry + 1.5 * risk if side == "LONG" else entry - 1.5 * risk
+    tp2 = entry + 3.0 * risk if side == "LONG" else entry - 3.0 * risk
+    if not valid_trade_levels(side, entry, sl, tp1):
+        return
+    rec_shadow(st, sym, tf, side, "LAB_M", entry, sl, tp1, [reason], d, score, tp2=tp2)
+
 
 def strategy_lab_shadow(st, sym, tf, d):
     """Run isolated A-F shadow experiments on the same closed OKX candles."""
@@ -1574,6 +1627,11 @@ def scan():
                     strategy_lab_shadow(st, sym, tf, dd)
                 except Exception as lab_error:
                     log(f"[LAB_SHADOW] {sym} {tf} {type(lab_error).__name__} {lab_error}")
+                # M: independent full Opus-style rule shadow; never depends on formal signal.
+                try:
+                    opus_full_shadow(st, sym, tf, dd)
+                except Exception as opus_error:
+                    log(f"[OPUS_M_SHADOW] {sym} {tf} {type(opus_error).__name__} {opus_error}")
                 # 信号只算一次
                 s = signal(dd, tf, sym, st, sl_type="2k")
                 if not s:
