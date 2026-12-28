@@ -601,13 +601,13 @@ def record_score_observation(st, sym, tf, d):
             review_diag_cache.clear()
         review_diag_cache[diag_key] = diagnostics
     scores = diagnostics.get("scores") or {}
-    if not scores:
+    if not scores or max(int(scores.get("long", 0)), int(scores.get("short", 0))) < 60:
         return
     key = f"{sym}|{tf}|{sig_ts}"
     obs = st.setdefault("score_observations", {})
     if key not in obs:
         obs[key] = {
-            "key": key, "sym": sym, "tf": tf, "signal_ts": sig_ts,
+            "key": key, "sym": sym, "tf": tf, "signal_ts": sig_ts, "close": float(d.c.iloc[-1]), "atr14": (diagnostics.get("volume_volatility") or {}).get("atr14"),
             "long_score": int(scores.get("long", 0)),
             "short_score": int(scores.get("short", 0)),
             "long_factors": scores.get("long_factors", {}),
@@ -618,8 +618,8 @@ def record_score_observation(st, sym, tf, d):
             "adx14": (diagnostics.get("strength") or {}).get("adx14"),
             "relative_volume20": (diagnostics.get("volume_volatility") or {}).get("relative_volume20")
         }
-    if len(obs) > 50000:
-        oldest = sorted(obs, key=lambda k: int(obs[k].get("signal_ts", 0)))[:len(obs)-50000]
+    if len(obs) > 20000:
+        oldest = sorted(obs, key=lambda k: int(obs[k].get("signal_ts", 0)))[:len(obs)-20000]
         for k in oldest:
             obs.pop(k, None)
 
