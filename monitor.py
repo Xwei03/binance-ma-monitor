@@ -956,6 +956,10 @@ def restore_orphaned_tracking(st):
             "type": typ, "sent_ts": sig_ts
         }, is_shadow)
         if tracker_id in active_ids:
+            if item.get("status") == "TRACKING_LOST":
+                item["status"] = "ACTIVE"
+                item["tracking_recovered_at"] = int(time.time())
+                item["tracking_recovered_from"] = "existing_active_pool"
             continue
 
         result_key = (item.get("sym"), tf, item.get("dir"), typ, sig_ts)
