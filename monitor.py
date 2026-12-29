@@ -907,6 +907,101 @@ def post_long(lines, max_len=2000, gap=2.0):
         if i < total: time.sleep(gap)
     return ok
 
+def restore_orphaned_tracking(st):
+    """Rebuild recent orphaned trackers from their durable K-line review records."""
+    now_ms = int(time.time() * 1000)
+    pools = {
+        "live": st.setdefault("live", []),
+        "shadow": st.setdefault("shadow", []),
+        "sltp_compare": st.setdefault("sltp_compare", [])
+    }
+    active_ids = set()
+    for pool_name, rows in pools.items():
+        is_shadow = pool_name != "live"
+        active_ids.update(review_id(x, is_shadow) for x in rows)
+
+    settled = {}
+    for row in st.get("results", []):
+        key = (row.get("sym"), row.get("tf"), row.get("dir"), row.get("type"),
+               int(row.get("sig_ts") or 0))
+        settled[key] = row
+    try:
+        with open("history_ledger.json", encoding="utf8") as f:
+            ledger_rows = json.load(f).get("settled", {}).values()
+        for row in ledger_rows:
+            key = (row.get("sym"), row.get("tf"), row.get("dir"), row.get("type"),
+                   int(row.get("sig_ts") or 0))
+            settled[key] = row
+    except (OSError, ValueError, TypeError):
+        pass
+
+    restored = 0
+    for item in st.get("kline_review", []):
+        if item.get("status") not in ("ACTIVE", "TRACKING_LOST"):
+            continue
+        tf = item.get("tf")
+        if tf not in TF:
+            continue
+        sig_ts = int(item.get("signal_ts") or 0)
+        bar_ms = 3600000 if tf == "1H" else 86400000
+        age_bars = (now_ms - sig_ts) / bar_ms if sig_ts else float("inf")
+        if age_bars < 0 or age_bars >= MAX_HOLD.get(tf, 0):
+            continue
+
+        typ = item.get("type", "")
+        is_shadow = item.get("category") == "shadow"
+        pool_name = "live" if not is_shadow else ("sltp_compare" if typ.startswith("SLTP_") else "shadow")
+        tracker_id = review_id({
+            "sym": item.get("sym"), "tf": tf, "dir": item.get("dir"),
+            "type": typ, "sent_ts": sig_ts
+        }, is_shadow)
+        if tracker_id in active_ids:
+            continue
+
+        result_key = (item.get("sym"), tf, item.get("dir"), typ, sig_ts)
+        settled_row = settled.get(result_key)
+        if settled_row:
+            item["status"] = settled_row.get("result", "ERROR")
+            item["closed_at"] = int(settled_row.get("rec_ts", now_ms) / 1000)
+            continue
+
+        entry, sl, tp = item.get("entry"), item.get("sl"), item.get("tp")
+        if not valid_trade_levels(item.get("dir"), entry, sl, tp):
+            continue
+        tracker = {
+            "sym": item.get("sym"), "tf": tf, "dir": item.get("dir"), "type": typ,
+            "entry": float(entry), "sl": float(sl), "tp": float(tp),
+            "score": int(item.get("score", 0) or 0), "sent_ts": sig_ts,
+            "alert_ts": int(item.get("created_at", 0) or 0) * 1000,
+            "reasons": list(item.get("reasons", [])),
+            "opus_score": int(item.get("opus_score", 0) or 0),
+            "opus_factors": item.get("opus_factors", {}),
+            "opus_score_detail": item.get("opus_score_detail", {}),
+            "opus_score_metrics": item.get("opus_score_metrics", {}),
+            "score_key": item.get("score_key", "")
+        }
+        if pool_name == "sltp_compare":
+            tracker.update({
+                "orig_sl": float(sl), "tp2": item.get("tp2"),
+                "source_type": item.get("source_type"),
+                "compare_key": "|".join([str(item.get("sym")), tf, str(item.get("dir")), typ, str(sig_ts)])
+            })
+        elif pool_name == "shadow":
+            tracker.update({
+                "orig_sl": float(sl), "tp2": item.get("tp2"),
+                "best_fav": float(entry), "managed_ts": sig_ts, "a": 0.0
+            })
+        pools[pool_name].append(tracker)
+        active_ids.add(tracker_id)
+        item["status"] = "ACTIVE"
+        item["tracking_recovered_at"] = int(time.time())
+        item["tracking_recovered_from"] = "TRACKING_LOST" if item.get("tracking_lost_at") else "orphaned_active"
+        restored += 1
+
+    if restored:
+        log(f"[TRACKING_RECOVERY] restored {restored} recent trackers from K-line review records")
+
+
 def clean(st):
     c = (int(time.time()) - KEEP_SENT_DAYS * 86400) * 1000
     is_keep = lambda v: v.get("ts", 0) >= c if isinstance(v, dict) else v >= c
@@ -1515,7 +1610,9 @@ def check_live(st, is_shadow=False, pool_name=None):
     pool_key, keep = (pool_name or ("shadow" if is_shadow else "live")), []
     for s in st.get(pool_key) or []:
         tf = s.get("tf")
-        if tf not in TF: continue
+        if tf not in TF:
+            keep.append(s)
+            continue
         d = candles(s["sym"], TF[tf][0], 300)
         if d is None: keep.append(s); continue
         side0 = s.get("dir")
@@ -1592,14 +1689,13 @@ def check_live(st, is_shadow=False, pool_name=None):
             review_finish(st, s, res_status if res_status in ("LOSS", "WIN", "BE") else "TIMEOUT", is_shadow)
             continue
         keep.append(s)
-    # Formal and shadow pools have different capacities; never truncate
-    # 300 shadow entries to the 20-entry formal limit.
-    pool_limit = 1200 if pool_key == "sltp_compare" else (MAX_SHADOW if is_shadow else MAX_LIVE)
-    st[pool_key] = keep[-pool_limit:]
+    # Capacity limits apply to new entries, never by evicting existing open trackers.
+    # Every accepted signal must remain tracked until settlement or explicit timeout.
+    st[pool_key] = keep
 
 def scan():
     btc_cache.clear()
-    st = load_state(); archive_history(st); clean(st)
+    st = load_state(); archive_history(st); restore_orphaned_tracking(st); clean(st)
     check_live(st, False); check_live(st, True); check_live(st, True, "sltp_compare")
     archive_history(st)
     archive_daily_snapshot(datetime.now(timezone.utc).strftime("%Y-%m-%d"), st.get("live", []), st.get("shadow", []), st.get("sltp_compare", []))
