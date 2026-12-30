@@ -297,29 +297,44 @@ def h4_filter(sym):
     body = abs(c - o)
     if body < 0.5 * a4:
         return 0
-    if amp > 1.5 * a4:
-        return 1 if c > o else -1 if c < o else 0
+    if amp > 1.5 * a4:        return 1 if c > o else -1 if c < o else 0
     return 0
 
 def bars_since(d, ts): return max(int(len(d[d.ts >= ts])) - 1, 0)
 
 def load_state():
+    defaults = {"sent":{}, "cool":{}, "live":[], "results":[], "shadow":[],
+                "shadow_cool":{}, "sltp_compare":[], "sltp_cool":{},
+                "score_observations":{}, "last_report":""}
     try:
-        with open(STATE, encoding="utf8") as f: return json.load(f)
-    except Exception: return {"sent":{}, "cool":{}, "live":[], "results":[], "shadow":[], "shadow_cool":{}, "sltp_compare":[], "sltp_cool":{}, "score_observations":{}, "last_report":""}
+        with open(STATE, encoding="utf8") as f:
+            state = json.load(f)
+    except FileNotFoundError:
+        return defaults
+    except (OSError, json.JSONDecodeError) as e:
+        raise RuntimeError(f"[STATE_READ_FAILED] {STATE}; refusing to overwrite existing state: {e}") from e
+    if not isinstance(state, dict):
+        raise RuntimeError(f"[STATE_INVALID] {STATE} root must be a JSON object; refusing to overwrite")
+    for key, value in defaults.items():
+        state.setdefault(key, value)
+    return state
 
 def save_state(st):
     with open(STATE + ".tmp", "w", encoding="utf8") as f: json.dump(st, f, ensure_ascii=False)
     os.replace(STATE + ".tmp", STATE)
 
 def archive_history(st):
-    """Append-only settlement archive; survives the short rolling results window."""
+    """Append-only settlement archive; never replace a damaged ledger with an empty one."""
     path = "history_ledger.json"
     try:
         with open(path, encoding="utf8") as f:
             ledger = json.load(f)
-    except (OSError, ValueError):
+    except FileNotFoundError:
         ledger = {"version": 1, "settled": {}, "daily": {}}
+    except (OSError, json.JSONDecodeError) as e:
+        raise RuntimeError(f"[LEDGER_READ_FAILED] {path}; refusing to overwrite existing history: {e}") from e
+    if not isinstance(ledger, dict):
+        raise RuntimeError(f"[LEDGER_INVALID] {path} root must be a JSON object; refusing to overwrite")
     ledger.setdefault("settled", {})
     ledger.setdefault("daily", {})
     for r in st.get("results", []):
@@ -334,13 +349,17 @@ def archive_history(st):
 
 
 def archive_daily_snapshot(day, live, shadow_live, sltp_live):
-    """Refresh UTC-day totals and backfill every settlement day still present in history."""
+    """Refresh UTC-day totals without silently resetting a damaged history ledger."""
     path = "history_ledger.json"
     try:
         with open(path, encoding="utf8") as f:
             ledger = json.load(f)
-    except (OSError, ValueError):
+    except FileNotFoundError:
         ledger = {"version": 1, "settled": {}, "daily": {}}
+    except (OSError, json.JSONDecodeError) as e:
+        raise RuntimeError(f"[LEDGER_READ_FAILED] {path}; refusing to overwrite existing history: {e}") from e
+    if not isinstance(ledger, dict):
+        raise RuntimeError(f"[LEDGER_INVALID] {path} root must be a JSON object; refusing to overwrite")
     rows = list(ledger.setdefault("settled", {}).values())
     by_day = {}
     for row in rows:
@@ -546,17 +565,18 @@ def review_diagnostics(d, signal_ts, timeframe="1H"):
                         "close_over_ema20":4 if c.iloc[i] > e20v else 0, "ema20_rising":4 if e20v > e20_prev3 else 0}
     short_trend_parts = {"ema20_under_50":6 if e20v < e50v else 0, "ema50_under_200":6 if e50v < e200v else 0,
                          "close_under_ema20":4 if c.iloc[i] < e20v else 0, "ema20_falling":4 if e20v < e20_prev3 else 0}
+    mh_prev2 = macd_hist.iloc[i-2] if i >= 2 else float("nan")
     rsi_num = float(rsi_v) if pd.notna(rsi_v) else None
     long_rsi = 6 if rsi_num is not None and 50 <= rsi_num <= 70 else 3 if rsi_num is not None and (45 <= rsi_num < 50 or 70 < rsi_num < 75) else 0
     short_rsi = 6 if rsi_num is not None and 30 <= rsi_num <= 50 else 3 if rsi_num is not None and (25 < rsi_num < 30 or 50 < rsi_num <= 55) else 0
     long_mom_parts = {"rsi_zone":long_rsi, "macd_positive":4 if pd.notna(mh) and mh > 0 else 0,
                       "macd_hist_rising":4 if pd.notna(mh) and pd.notna(mh_prev) and mh > mh_prev else 0,
                       "rsi_rising":3 if pd.notna(rsi_v) and pd.notna(rsi_prev3) and rsi_v > rsi_prev3 else 0,
-                      "macd_acceleration":3 if pd.notna(mh) and pd.notna(mh_prev) and mh > mh_prev else 0}
+                      "macd_acceleration":3 if pd.notna(mh) and pd.notna(mh_prev) and pd.notna(mh_prev2) and (mh-mh_prev) > (mh_prev-mh_prev2) else 0}
     short_mom_parts = {"rsi_zone":short_rsi, "macd_negative":4 if pd.notna(mh) and mh < 0 else 0,
                        "macd_hist_falling":4 if pd.notna(mh) and pd.notna(mh_prev) and mh < mh_prev else 0,
                        "rsi_falling":3 if pd.notna(rsi_v) and pd.notna(rsi_prev3) and rsi_v < rsi_prev3 else 0,
-                       "macd_acceleration":3 if pd.notna(mh) and pd.notna(mh_prev) and mh < mh_prev else 0}
+                       "macd_acceleration":3 if pd.notna(mh) and pd.notna(mh_prev) and pd.notna(mh_prev2) and (mh-mh_prev) < (mh_prev-mh_prev2) else 0}
     adx_num = float(ax) if pd.notna(ax) else None
     adx_points = 8 if adx_num is not None and adx_num >= 25 else 6 if adx_num is not None and adx_num >= 20 else 3 if adx_num is not None and adx_num >= 15 else 0
     adx_rising = 6 if pd.notna(ax) and pd.notna(adx_prev3) and ax > adx_prev3 else 0
@@ -575,15 +595,15 @@ def review_diagnostics(d, signal_ts, timeframe="1H"):
     local_bias = "UP" if e20v > e50v and c.iloc[i] > e20v else "DOWN" if e20v < e50v and c.iloc[i] < e20v else "FLAT"
     daily = daily_bias[i]
     if htf == "N/A":
-        long_mtf_parts = {"h1_h4_alignment":4, "h4_structure":3, "h1_daily_conflict":3}
+        long_mtf_parts = {"h1_h4_alignment":4, "h4_structure":3, "daily_alignment":3}
         short_mtf_parts = dict(long_mtf_parts)
     else:
         long_mtf_parts = {"h1_h4_alignment":8 if local_bias == "UP" and htf == "UP" else 0 if local_bias == "DOWN" and htf == "DOWN" else 4,
                           "h4_structure":6 if htf == "UP" else 0 if htf == "DOWN" else 3,
-                          "h1_daily_conflict":6 if daily == "UP" else 0 if daily == "DOWN" else 3}
+                          "daily_alignment":6 if daily == "UP" else 0 if daily == "DOWN" else 3}
         short_mtf_parts = {"h1_h4_alignment":8 if local_bias == "DOWN" and htf == "DOWN" else 0 if local_bias == "UP" and htf == "UP" else 4,
                            "h4_structure":6 if htf == "DOWN" else 0 if htf == "UP" else 3,
-                           "h1_daily_conflict":6 if daily == "DOWN" else 0 if daily == "UP" else 3}
+                           "daily_alignment":6 if daily == "DOWN" else 0 if daily == "UP" else 3}
     part_sum = lambda z: int(sum(z.values()))
     long_parts = {"trend":long_trend_parts, "momentum":long_mom_parts, "strength":long_strength_parts, "volume":long_volume_parts, "multi_timeframe":long_mtf_parts}
     short_parts = {"trend":short_trend_parts, "momentum":short_mom_parts, "strength":short_strength_parts, "volume":short_volume_parts, "multi_timeframe":short_mtf_parts}
@@ -597,8 +617,7 @@ def review_diagnostics(d, signal_ts, timeframe="1H"):
     elif c.iloc[i] > e200v and e200.iloc[i] > e200.iloc[max(0,i-5)] and pd.notna(ax) and ax >= 20: regime = "TREND_UP"
     elif c.iloc[i] < e200v and e200.iloc[i] < e200.iloc[max(0,i-5)] and pd.notna(ax) and ax >= 20: regime = "TREND_DOWN"
     else: regime = "RANGE"
-    recent = []
-    for j in range(max(0, i-4), i+1):
+    recent = []    for j in range(max(0, i-4), i+1):
         z = candle_info(j)
         recent.append({"bars_ago": i-j, "ts": int(x.ts.iloc[j]), "o": _num(o.iloc[j]), "h": _num(h.iloc[j]),
                        "l": _num(l.iloc[j]), "c": _num(c.iloc[j]), "pattern": z["pattern"],
@@ -775,16 +794,18 @@ def review_update(st, s, d, is_shadow=False):
     item.setdefault("post", []).extend(new_rows)
     item["post"].sort(key=lambda x: int(x["ts"]))
     item["post"] = item["post"][-200:]
-def review_finish(st, s, result, is_shadow=False):
+def review_finish(st, s, result, is_shadow=False, exit_ts=None):
     rid = review_id(s, is_shadow)
     item = next((x for x in st.get("kline_review", []) if x.get("id") == rid), None)
     if item is None and is_shadow:
         legacy_id = "|".join([s["sym"], s["tf"], s["dir"], s["type"], str(int(s.get("sent_ts") or s.get("anchor") or 0)), "shadow"])
         item = next((x for x in st.get("kline_review", []) if x.get("id") == legacy_id), None)
     if item:
+        if exit_ts is not None:
+            item["post"] = [x for x in item.get("post", []) if int(x.get("ts", 0)) <= int(exit_ts)]
         item["status"] = result
         item["closed_at"] = int(time.time())
-        item["closed_ts"] = int(time.time() * 1000)
+        item["closed_ts"] = int(exit_ts) if exit_ts is not None else int(time.time() * 1000)
 
 def write_review_export(st):
     payload = {
@@ -897,8 +918,7 @@ def post_long(lines, max_len=2000, gap=2.0):
             batches.append(line[:limit]); line = line[limit:]
         if line and current and len(current) + len(line) + 1 > limit:
             batches.append(current); current = ""
-        if line: current = current + "\n" + line if current else line
-    if current: batches.append(current)
+        if line: current = current + "\n" + line if current else line    if current: batches.append(current)
     ok, total = True, len(batches)
     for i, batch in enumerate(batches, 1):
         msg = f"{prefix}（第{i}/{total}批）\n{batch}"
@@ -1197,8 +1217,7 @@ def prepare(d, tf, sym, st, sl_type="2k"):
         has_wall = bool(cands)
         if cands and s >= need:
             price1, _ = cands[0]
-            cd1 = price1 * (disc_l if side=="LONG" else disc_s)
-            tp_r = None
+            cd1 = price1 * (disc_l if side=="LONG" else disc_s)            tp_r = None
             if (cd1 > p and side=="LONG") or (cd1 < p and side=="SHORT"):
                 rr_r = (cd1 - p) / risk if side == "LONG" else (p - cd1) / risk
                 if rr_r >= need_rr:
@@ -1497,8 +1516,7 @@ def strategy_lab_shadow(st, sym, tf, d):
     # I: stricter paired filter for A breakouts; reject stretched or climactic candles.
     i_confirmed = []
     body_now = abs(close - float(row["open"]))
-    stretch = abs(close - float(row["ema20"])) / atr_now
-    climax = body_now >= 1.25*atr_now and float(row["vol_ratio"]) >= 1.50
+    stretch = abs(close - float(row["ema20"])) / atr_now    climax = body_now >= 1.25*atr_now and float(row["vol_ratio"]) >= 1.50
     for variant, side in list(candidates):
         if variant != "LAB_A":
             continue
@@ -1652,20 +1670,31 @@ def check_live(st, is_shadow=False, pool_name=None):
             continue
         f = d[d.ts > int(s.get("sent_ts") or s.get("anchor") or d.ts.iloc[-1])]
         if len(f) == 0: keep.append(s); continue
-        review_update(st, s, d, is_shadow)
         sl, tp, side, typ, ent, tp_v = s["sl"], s["tp"], s["dir"], s.get("type",""), s.get("entry",0) or 0, s.get("tp",0) or 0
-        res_status = None
+        res_status, exit_ts = None, None
         if is_shadow and typ == "LAB_F":
             res_status = managed_shadow_exit(s, f)
             if res_status is not None and s.get("managed_exit_ts"):
-                f = f[f.ts <= int(s["managed_exit_ts"])]
+                exit_ts = int(s["managed_exit_ts"])
         else:
             for _, r in f.iterrows():
                 hs, ht = (r.l <= sl) if side == "LONG" else (r.h >= sl), (r.h >= tp) if side == "LONG" else (r.l <= tp)
-                if hs and ht: res_status = {"LOSS":"LOSS", "WIN":"WIN"}.get(resolve(s["sym"], side, sl, tp, int(r.ts), int(r.ts) + (86400000 if tf=="1D" else 3600000), tf), "UNKNOWN"); break
-                elif hs: res_status = "LOSS"; break
-                elif ht: res_status = "WIN"; break
+                if hs and ht:
+                    res_status = {"LOSS":"LOSS", "WIN":"WIN"}.get(resolve(s["sym"], side, sl, tp, int(r.ts), int(r.ts) + (86400000 if tf=="1D" else 3600000), tf), "UNKNOWN")
+                    if res_status != "UNKNOWN": exit_ts = int(r.ts)
+                    break
+                elif hs:
+                    res_status, exit_ts = "LOSS", int(r.ts)
+                    break
+                elif ht:
+                    res_status, exit_ts = "WIN", int(r.ts)
+                    break
         if res_status == "UNKNOWN": keep.append(s); continue
+        if exit_ts is not None:
+            f = f[f.ts <= exit_ts]
+            review_update(st, s, d[d.ts <= exit_ts], is_shadow)
+        else:
+            review_update(st, s, d, is_shadow)
         mfe = ((f.h.max() - ent) / ent) if (side == "LONG" and ent) else ((ent - f.l.min()) / ent) if ent else 0
         mfe_pct = ((f.h.max() - ent) if side=="LONG" else (ent - f.l.min())) / ((tp_v - ent) if side=="LONG" else (ent - tp_v)) if (ent and tp_v and tp_v!=ent) else 0
         if res_status in ("LOSS", "WIN", "BE") or bars_since(d, int(s.get("sent_ts") or s.get("anchor") or d.ts.iloc[-1])) >= MAX_HOLD.get(tf, 100):
@@ -1690,7 +1719,7 @@ def check_live(st, is_shadow=False, pool_name=None):
                     "mfe_pct": round(min(mfe_pct,1.0)*100,1), "mae": round((_mae_p / ent if ent else 0)*100,2), "mae_pct": round(min(_mae_p / _risk, 1.0)*100,1) if _risk>0 else 0,
                     "shadow": True, "reasons": s.get("reasons", [])
                 })
-            review_finish(st, s, res_status if res_status in ("LOSS", "WIN", "BE") else "TIMEOUT", is_shadow)
+            review_finish(st, s, res_status if res_status in ("LOSS", "WIN", "BE") else "TIMEOUT", is_shadow, exit_ts)
             continue
         keep.append(s)
     # Capacity limits apply to new entries, never by evicting existing open trackers.
