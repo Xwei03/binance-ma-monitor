@@ -1698,6 +1698,17 @@ def check_live(st, is_shadow=False, pool_name=None):
             review_update(st, s, d, is_shadow)
             keep.append(s)
             continue
+        # A timeout is an exit at the final candle inside the configured
+        # holding window. Never include later candles in MFE/MAE or review data.
+        timed_out = (
+            res_status is None
+            and bars_since(d, int(s.get("sent_ts") or s.get("anchor") or d.ts.iloc[-1])) >= MAX_HOLD.get(tf, 100)
+        )
+        if timed_out:
+            hold_bars = MAX_HOLD.get(tf, 100)
+            if len(f) >= hold_bars:
+                exit_ts = int(f.ts.iloc[hold_bars - 1])
+                res_status = "TIMEOUT"
         if exit_ts is not None:
             f = f[f.ts <= exit_ts]
             review_update(st, s, d[d.ts <= exit_ts], is_shadow)
