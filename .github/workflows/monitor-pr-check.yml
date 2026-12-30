@@ -1,0 +1,32 @@
+name: Monitor PR isolated checks
+
+on:
+  pull_request:
+    branches: [main]
+    paths:
+      - "monitor.py"
+      - "tests/**"
+      - ".github/workflows/monitor-pr-check.yml"
+
+permissions:
+  contents: read
+
+concurrency:
+  group: monitor-pr-check-${{ github.event.pull_request.number }}
+  cancel-in-progress: true
+
+jobs:
+  static-and-regression:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - name: Checkout pull request code
+        uses: actions/checkout@v4
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+      - name: Compile monitor without executing it
+        run: python -m py_compile monitor.py
+      - name: Run isolated regression tests
+        run: python -m unittest discover -s tests -v
