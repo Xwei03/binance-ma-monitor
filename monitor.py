@@ -1694,7 +1694,10 @@ def check_live(st, is_shadow=False, pool_name=None):
                 elif ht:
                     res_status, exit_ts = "WIN", int(r.ts)
                     break
-        if res_status == "UNKNOWN": keep.append(s); continue
+        if res_status == "UNKNOWN":
+            review_update(st, s, d, is_shadow)
+            keep.append(s)
+            continue
         if exit_ts is not None:
             f = f[f.ts <= exit_ts]
             review_update(st, s, d[d.ts <= exit_ts], is_shadow)
