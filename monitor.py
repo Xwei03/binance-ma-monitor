@@ -297,7 +297,8 @@ def h4_filter(sym):
     body = abs(c - o)
     if body < 0.5 * a4:
         return 0
-    if amp > 1.5 * a4:        return 1 if c > o else -1 if c < o else 0
+    if amp > 1.5 * a4:
+        return 1 if c > o else -1 if c < o else 0
     return 0
 
 def bars_since(d, ts): return max(int(len(d[d.ts >= ts])) - 1, 0)
@@ -617,7 +618,8 @@ def review_diagnostics(d, signal_ts, timeframe="1H"):
     elif c.iloc[i] > e200v and e200.iloc[i] > e200.iloc[max(0,i-5)] and pd.notna(ax) and ax >= 20: regime = "TREND_UP"
     elif c.iloc[i] < e200v and e200.iloc[i] < e200.iloc[max(0,i-5)] and pd.notna(ax) and ax >= 20: regime = "TREND_DOWN"
     else: regime = "RANGE"
-    recent = []    for j in range(max(0, i-4), i+1):
+    recent = []
+    for j in range(max(0, i-4), i+1):
         z = candle_info(j)
         recent.append({"bars_ago": i-j, "ts": int(x.ts.iloc[j]), "o": _num(o.iloc[j]), "h": _num(h.iloc[j]),
                        "l": _num(l.iloc[j]), "c": _num(c.iloc[j]), "pattern": z["pattern"],
@@ -918,7 +920,8 @@ def post_long(lines, max_len=2000, gap=2.0):
             batches.append(line[:limit]); line = line[limit:]
         if line and current and len(current) + len(line) + 1 > limit:
             batches.append(current); current = ""
-        if line: current = current + "\n" + line if current else line    if current: batches.append(current)
+        if line: current = current + "\n" + line if current else line
+    if current: batches.append(current)
     ok, total = True, len(batches)
     for i, batch in enumerate(batches, 1):
         msg = f"{prefix}（第{i}/{total}批）\n{batch}"
@@ -1217,7 +1220,8 @@ def prepare(d, tf, sym, st, sl_type="2k"):
         has_wall = bool(cands)
         if cands and s >= need:
             price1, _ = cands[0]
-            cd1 = price1 * (disc_l if side=="LONG" else disc_s)            tp_r = None
+            cd1 = price1 * (disc_l if side=="LONG" else disc_s)
+            tp_r = None
             if (cd1 > p and side=="LONG") or (cd1 < p and side=="SHORT"):
                 rr_r = (cd1 - p) / risk if side == "LONG" else (p - cd1) / risk
                 if rr_r >= need_rr:
@@ -1516,7 +1520,8 @@ def strategy_lab_shadow(st, sym, tf, d):
     # I: stricter paired filter for A breakouts; reject stretched or climactic candles.
     i_confirmed = []
     body_now = abs(close - float(row["open"]))
-    stretch = abs(close - float(row["ema20"])) / atr_now    climax = body_now >= 1.25*atr_now and float(row["vol_ratio"]) >= 1.50
+    stretch = abs(close - float(row["ema20"])) / atr_now
+    climax = body_now >= 1.25*atr_now and float(row["vol_ratio"]) >= 1.50
     for variant, side in list(candidates):
         if variant != "LAB_A":
             continue
