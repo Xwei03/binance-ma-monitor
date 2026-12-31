@@ -82,7 +82,7 @@ jobs:
           if already_started:
               print("Strategy Lab run already exists in this UTC hour:", already_started)
               with open(os.environ["GITHUB_OUTPUT"], "a") as out:
-                  out.write("dispatch=false\\n")
+                  out.write("dispatch=false\n")
           else:
               print("No Strategy Lab run found for this UTC hour; dispatching the matching run.")
               status, _ = request(
@@ -93,7 +93,7 @@ jobs:
               if status not in (201, 204):
                   raise SystemExit(f"Unexpected dispatch response: HTTP {status}")
               with open(os.environ["GITHUB_OUTPUT"], "a") as out:
-                  out.write("dispatch=true\\n")
+                  out.write("dispatch=true\n")
           PY
 
       - name: Report fallback decision
