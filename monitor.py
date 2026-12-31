@@ -45,6 +45,7 @@ TYP = {
     "SLTP_STRUCTURE": "止盈止损对照-优化结构"
 }
 cache, btc_cache, stop, last_req = {}, {}, False, [0.0]
+invalid_instruments = set()
 review_diag_cache = {}
 
 def hdr():
@@ -103,6 +104,10 @@ def get(path, p=None):
             if x.get("code") == "50011":
                 time.sleep(min(3 * 2**i, 30))
                 continue
+            if x.get("code") == "51001" and path.endswith("/market/candles") and (p or {}).get("instId"):
+                invalid_instruments.add(str((p or {}).get("instId")))
+                log("[OKX_INVALID_INSTRUMENT]", (p or {}).get("instId"), x.get("code"), str(x.get("msg", ""))[:160])
+                return
             log("[OKX_API_ERROR]", path, x.get("code"), str(x.get("msg", ""))[:160])
             return
         except requests.HTTPError as e:
@@ -978,6 +983,10 @@ def restore_orphaned_tracking(st):
             item["closed_ts"] = int(settled_row.get("rec_ts", now_ms))
             item["settlement_reconciled_at"] = int(time.time())
             continue
+        # A confirmed OKX 51001 means the contract ID no longer exists.
+        # Keep the outcome unknown; do not repeatedly recreate an untrackable order.
+        if item.get("tracking_lost_reason") == "OKX_51001_INSTRUMENT_NOT_FOUND":
+            continue
 
         bar_ms = 3600000 if tf == "1H" else 86400000
         age_bars = (now_ms - sig_ts) / bar_ms if sig_ts else float("inf")
@@ -1645,7 +1654,18 @@ def check_live(st, is_shadow=False, pool_name=None):
             keep.append(s)
             continue
         d = candles(s["sym"], TF[tf][0], 300)
-        if d is None: keep.append(s); continue
+        if d is None:
+            if s.get("sym") in invalid_instruments:
+                log(f"[TRACKING_LOST] OKX instrument no longer exists: {s.get('sym')} {tf} {s.get('dir')}")
+                rid = review_id(s, is_shadow)
+                item = next((x for x in st.get("kline_review", []) if x.get("id") == rid), None)
+                if item is not None:
+                    item["status"] = "TRACKING_LOST"
+                    item["tracking_lost_at"] = int(time.time())
+                    item["tracking_lost_reason"] = "OKX_51001_INSTRUMENT_NOT_FOUND"
+                continue
+            keep.append(s)
+            continue
         side0 = s.get("dir")
         entry0, sl0, tp0 = float(s.get("entry", 0) or 0), float(s.get("sl", 0) or 0), float(s.get("tp", 0) or 0)
         if is_shadow and s.get("type") == "LAB_F":
