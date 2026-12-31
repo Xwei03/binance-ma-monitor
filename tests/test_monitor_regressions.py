@@ -138,6 +138,23 @@ class TrackingReconciliationTests(unittest.TestCase):
         self.assertEqual(state["live"], [])
         self.assertIn("settlement_reconciled_at", review)
 
+    def test_delisted_instrument_tracking_is_not_restored(self):
+        now_ms = int(time.time() * 1000)
+        sig_ts = now_ms - 10 * 3600000
+        review = {
+            "id": f"DELISTED-USDT-SWAP|1H|LONG|BREAKOUT|{sig_ts}|shadow",
+            "sym": "DELISTED-USDT-SWAP", "tf": "1H", "dir": "LONG",
+            "type": "BREAKOUT", "category": "shadow", "signal_ts": sig_ts,
+            "status": "TRACKING_LOST",
+            "tracking_lost_reason": "OKX_51001_INSTRUMENT_NOT_FOUND",
+            "entry": 100, "sl": 95, "tp": 110
+        }
+        state = {"live": [], "shadow": [], "sltp_compare": [],
+                 "results": [], "kline_review": [review]}
+        self.ns["restore_orphaned_tracking"](state)
+        self.assertEqual(review["status"], "TRACKING_LOST")
+        self.assertEqual(state["shadow"], [])
+
     def test_same_signal_formal_and_shadow_are_not_cross_reconciled(self):
         now_ms = int(time.time() * 1000)
         sig_ts = now_ms - 10 * 3600000
