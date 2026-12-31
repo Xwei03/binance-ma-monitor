@@ -1,6 +1,8 @@
 name: Strategy Lab - Scheduled Run Fallback
 
 on:
+  schedule:
+    - cron: "0 * * * *"
   workflow_dispatch:
     inputs:
       slot:
@@ -11,7 +13,7 @@ on:
           - "0"
 
 concurrency:
-  group: strategy-lab-fallback-${{ inputs.slot }}
+  group: strategy-lab-fallback-${{ inputs.slot || '0' }}
   cancel-in-progress: false
 
 permissions:
@@ -23,12 +25,12 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 5
     steps:
-      - name: Check whether GitHub's native schedule already started
+      - name: Check whether the Strategy Lab run already started
         id: guard
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           GH_REPOSITORY: ${{ github.repository }}
-          SLOT: ${{ inputs.slot }}
+          SLOT: ${{ inputs.slot || '0' }}
         run: |
           python - <<'PY'
           import datetime as dt
@@ -44,8 +46,7 @@ jobs:
               raise SystemExit("Fallback slot must be UTC :00.")
           if now.minute > 15:
               raise SystemExit(f"Fallback arrived {now.minute} minutes after UTC :00; refusing stale dispatch.")
-          scheduled_at = now.replace(minute=0)
-          window_start = scheduled_at - dt.timedelta(minutes=1)
+          window_start = now.replace(minute=0) - dt.timedelta(minutes=1)
 
           base = f"https://api.github.com/repos/{repo}"
           headers = {
@@ -79,11 +80,11 @@ jobs:
                   })
 
           if already_started:
-              print("Native/manual Strategy Lab run already exists in this slot window:", already_started)
+              print("Strategy Lab run already exists in this UTC hour:", already_started)
               with open(os.environ["GITHUB_OUTPUT"], "a") as out:
                   out.write("dispatch=false\n")
           else:
-              print("No run found for UTC :00; dispatching the matching Strategy Lab run.")
+              print("No Strategy Lab run found for this UTC hour; dispatching the matching run.")
               status, _ = request(
                   base + "/actions/workflows/455414385/dispatches",
                   method="POST",
