@@ -945,15 +945,15 @@ def restore_orphaned_tracking(st):
 
     settled = {}
     for row in st.get("results", []):
-        key = (row.get("sym"), row.get("tf"), row.get("dir"), row.get("type"),
-               int(row.get("sig_ts") or 0))
+        key = (bool(row.get("shadow")), row.get("sym"), row.get("tf"), row.get("dir"),
+               row.get("type"), int(row.get("sig_ts") or 0))
         settled[key] = row
     try:
         with open("history_ledger.json", encoding="utf8") as f:
             ledger_rows = json.load(f).get("settled", {}).values()
         for row in ledger_rows:
-            key = (row.get("sym"), row.get("tf"), row.get("dir"), row.get("type"),
-                   int(row.get("sig_ts") or 0))
+            key = (bool(row.get("shadow")), row.get("sym"), row.get("tf"), row.get("dir"),
+                   row.get("type"), int(row.get("sig_ts") or 0))
             settled[key] = row
     except (OSError, ValueError, TypeError):
         pass
@@ -966,13 +966,24 @@ def restore_orphaned_tracking(st):
         if tf not in TF:
             continue
         sig_ts = int(item.get("signal_ts") or 0)
+        typ = item.get("type", "")
+        is_shadow = item.get("category") == "shadow"
+        result_key = (is_shadow, item.get("sym"), tf, item.get("dir"), typ, sig_ts)
+        settled_row = settled.get(result_key)
+        # Reconcile against the durable settlement ledger before applying the
+        # holding-window guard. Old reviews can be settled even after MAX_HOLD.
+        if settled_row:
+            item["status"] = settled_row.get("result", "ERROR")
+            item["closed_at"] = int(settled_row.get("rec_ts", now_ms) / 1000)
+            item["closed_ts"] = int(settled_row.get("rec_ts", now_ms))
+            item["settlement_reconciled_at"] = int(time.time())
+            continue
+
         bar_ms = 3600000 if tf == "1H" else 86400000
         age_bars = (now_ms - sig_ts) / bar_ms if sig_ts else float("inf")
         if age_bars < 0 or age_bars >= MAX_HOLD.get(tf, 0):
             continue
 
-        typ = item.get("type", "")
-        is_shadow = item.get("category") == "shadow"
         pool_name = "live" if not is_shadow else ("sltp_compare" if typ.startswith("SLTP_") else "shadow")
         tracker_id = review_id({
             "sym": item.get("sym"), "tf": tf, "dir": item.get("dir"),
@@ -983,13 +994,6 @@ def restore_orphaned_tracking(st):
                 item["status"] = "ACTIVE"
                 item["tracking_recovered_at"] = int(time.time())
                 item["tracking_recovered_from"] = "existing_active_pool"
-            continue
-
-        result_key = (item.get("sym"), tf, item.get("dir"), typ, sig_ts)
-        settled_row = settled.get(result_key)
-        if settled_row:
-            item["status"] = settled_row.get("result", "ERROR")
-            item["closed_at"] = int(settled_row.get("rec_ts", now_ms) / 1000)
             continue
 
         entry, sl, tp = item.get("entry"), item.get("sl"), item.get("tp")
