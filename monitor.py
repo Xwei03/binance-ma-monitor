@@ -45,6 +45,7 @@ TYP = {
     "SLTP_STRUCTURE": "止盈止损对照-优化结构"
 }
 cache, btc_cache, stop, last_req = {}, {}, False, [0.0]
+invalid_instruments = set()
 review_diag_cache = {}
 
 def hdr():
@@ -103,6 +104,10 @@ def get(path, p=None):
             if x.get("code") == "50011":
                 time.sleep(min(3 * 2**i, 30))
                 continue
+            if x.get("code") == "51001" and path.endswith("/market/candles") and (p or {}).get("instId"):
+                invalid_instruments.add(str((p or {}).get("instId")))
+                log("[OKX_INVALID_INSTRUMENT]", (p or {}).get("instId"), x.get("code"), str(x.get("msg", ""))[:160])
+                return
             log("[OKX_API_ERROR]", path, x.get("code"), str(x.get("msg", ""))[:160])
             return
         except requests.HTTPError as e:
@@ -945,15 +950,15 @@ def restore_orphaned_tracking(st):
 
     settled = {}
     for row in st.get("results", []):
-        key = (row.get("sym"), row.get("tf"), row.get("dir"), row.get("type"),
-               int(row.get("sig_ts") or 0))
+        key = (bool(row.get("shadow")), row.get("sym"), row.get("tf"), row.get("dir"),
+               row.get("type"), int(row.get("sig_ts") or 0))
         settled[key] = row
     try:
         with open("history_ledger.json", encoding="utf8") as f:
             ledger_rows = json.load(f).get("settled", {}).values()
         for row in ledger_rows:
-            key = (row.get("sym"), row.get("tf"), row.get("dir"), row.get("type"),
-                   int(row.get("sig_ts") or 0))
+            key = (bool(row.get("shadow")), row.get("sym"), row.get("tf"), row.get("dir"),
+                   row.get("type"), int(row.get("sig_ts") or 0))
             settled[key] = row
     except (OSError, ValueError, TypeError):
         pass
@@ -966,13 +971,28 @@ def restore_orphaned_tracking(st):
         if tf not in TF:
             continue
         sig_ts = int(item.get("signal_ts") or 0)
+        typ = item.get("type", "")
+        is_shadow = item.get("category") == "shadow"
+        result_key = (is_shadow, item.get("sym"), tf, item.get("dir"), typ, sig_ts)
+        settled_row = settled.get(result_key)
+        # Reconcile against the durable settlement ledger before applying the
+        # holding-window guard. Old reviews can be settled even after MAX_HOLD.
+        if settled_row:
+            item["status"] = settled_row.get("result", "ERROR")
+            item["closed_at"] = int(settled_row.get("rec_ts", now_ms) / 1000)
+            item["closed_ts"] = int(settled_row.get("rec_ts", now_ms))
+            item["settlement_reconciled_at"] = int(time.time())
+            continue
+        # A confirmed OKX 51001 means the contract ID no longer exists.
+        # Keep the outcome unknown; do not repeatedly recreate an untrackable order.
+        if item.get("tracking_lost_reason") == "OKX_51001_INSTRUMENT_NOT_FOUND":
+            continue
+
         bar_ms = 3600000 if tf == "1H" else 86400000
         age_bars = (now_ms - sig_ts) / bar_ms if sig_ts else float("inf")
         if age_bars < 0 or age_bars >= MAX_HOLD.get(tf, 0):
             continue
 
-        typ = item.get("type", "")
-        is_shadow = item.get("category") == "shadow"
         pool_name = "live" if not is_shadow else ("sltp_compare" if typ.startswith("SLTP_") else "shadow")
         tracker_id = review_id({
             "sym": item.get("sym"), "tf": tf, "dir": item.get("dir"),
@@ -983,13 +1003,6 @@ def restore_orphaned_tracking(st):
                 item["status"] = "ACTIVE"
                 item["tracking_recovered_at"] = int(time.time())
                 item["tracking_recovered_from"] = "existing_active_pool"
-            continue
-
-        result_key = (item.get("sym"), tf, item.get("dir"), typ, sig_ts)
-        settled_row = settled.get(result_key)
-        if settled_row:
-            item["status"] = settled_row.get("result", "ERROR")
-            item["closed_at"] = int(settled_row.get("rec_ts", now_ms) / 1000)
             continue
 
         entry, sl, tp = item.get("entry"), item.get("sl"), item.get("tp")
@@ -1641,7 +1654,18 @@ def check_live(st, is_shadow=False, pool_name=None):
             keep.append(s)
             continue
         d = candles(s["sym"], TF[tf][0], 300)
-        if d is None: keep.append(s); continue
+        if d is None:
+            if s.get("sym") in invalid_instruments:
+                log(f"[TRACKING_LOST] OKX instrument no longer exists: {s.get('sym')} {tf} {s.get('dir')}")
+                rid = review_id(s, is_shadow)
+                item = next((x for x in st.get("kline_review", []) if x.get("id") == rid), None)
+                if item is not None:
+                    item["status"] = "TRACKING_LOST"
+                    item["tracking_lost_at"] = int(time.time())
+                    item["tracking_lost_reason"] = "OKX_51001_INSTRUMENT_NOT_FOUND"
+                continue
+            keep.append(s)
+            continue
         side0 = s.get("dir")
         entry0, sl0, tp0 = float(s.get("entry", 0) or 0), float(s.get("sl", 0) or 0), float(s.get("tp", 0) or 0)
         if is_shadow and s.get("type") == "LAB_F":

@@ -93,5 +93,90 @@ class MonitorTimeoutGuardTests(unittest.TestCase):
         self.assertIn('res_status = "TIMEOUT"', source)
 
 
+class TrackingReconciliationTests(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.old_cwd = os.getcwd()
+        os.chdir(self.tmp.name)
+        self.ns = {
+            "json": json, "os": os, "time": time,
+            "TF": {"1H": ("1H", 300, 73, 6), "1D": ("1D", 300, 72, 4)},
+            "MAX_HOLD": {"1H": 100, "1D": 30},
+            "review_id": lambda s, is_shadow=False: "|".join([
+                s["sym"], s["tf"], s["dir"], s["type"],
+                str(int(s.get("sent_ts") or s.get("anchor") or 0)),
+                "shadow" if is_shadow else "live"
+            ]),
+            "valid_trade_levels": lambda side, entry, sl, tp:
+                (sl < entry < tp) if side == "LONG" else (tp < entry < sl),
+            "log": lambda *args: None
+        }
+        load_function("restore_orphaned_tracking", self.ns)
+
+    def tearDown(self):
+        os.chdir(self.old_cwd)
+        self.tmp.cleanup()
+
+    def test_old_tracking_lost_is_reconciled_from_ledger_before_age_guard(self):
+        now_ms = int(time.time() * 1000)
+        sig_ts = now_ms - 150 * 3600000
+        review = {
+            "id": f"BTC-USDT-SWAP|1H|LONG|BREAKOUT|{sig_ts}|live",
+            "sym": "BTC-USDT-SWAP", "tf": "1H", "dir": "LONG",
+            "type": "BREAKOUT", "category": "live", "signal_ts": sig_ts,
+            "status": "TRACKING_LOST", "entry": 100, "sl": 95, "tp": 110
+        }
+        ledger = {"version": 1, "settled": {"k": {
+            "sym": "BTC-USDT-SWAP", "tf": "1H", "dir": "LONG",
+            "type": "BREAKOUT", "sig_ts": sig_ts, "shadow": False,
+            "result": "WIN", "rec_ts": now_ms - 10_000
+        }}}
+        Path("history_ledger.json").write_text(json.dumps(ledger), encoding="utf-8")
+        state = {"live": [], "shadow": [], "sltp_compare": [],
+                 "results": [], "kline_review": [review]}
+        self.ns["restore_orphaned_tracking"](state)
+        self.assertEqual(review["status"], "WIN")
+        self.assertEqual(state["live"], [])
+        self.assertIn("settlement_reconciled_at", review)
+
+    def test_delisted_instrument_tracking_is_not_restored(self):
+        now_ms = int(time.time() * 1000)
+        sig_ts = now_ms - 10 * 3600000
+        review = {
+            "id": f"DELISTED-USDT-SWAP|1H|LONG|BREAKOUT|{sig_ts}|shadow",
+            "sym": "DELISTED-USDT-SWAP", "tf": "1H", "dir": "LONG",
+            "type": "BREAKOUT", "category": "shadow", "signal_ts": sig_ts,
+            "status": "TRACKING_LOST",
+            "tracking_lost_reason": "OKX_51001_INSTRUMENT_NOT_FOUND",
+            "entry": 100, "sl": 95, "tp": 110
+        }
+        state = {"live": [], "shadow": [], "sltp_compare": [],
+                 "results": [], "kline_review": [review]}
+        self.ns["restore_orphaned_tracking"](state)
+        self.assertEqual(review["status"], "TRACKING_LOST")
+        self.assertEqual(state["shadow"], [])
+
+    def test_same_signal_formal_and_shadow_are_not_cross_reconciled(self):
+        now_ms = int(time.time() * 1000)
+        sig_ts = now_ms - 10 * 3600000
+        review = {
+            "id": f"BTC-USDT-SWAP|1H|LONG|BREAKOUT|{sig_ts}|shadow",
+            "sym": "BTC-USDT-SWAP", "tf": "1H", "dir": "LONG",
+            "type": "BREAKOUT", "category": "shadow", "signal_ts": sig_ts,
+            "status": "TRACKING_LOST", "entry": 100, "sl": 95, "tp": 110
+        }
+        ledger = {"version": 1, "settled": {"k": {
+            "sym": "BTC-USDT-SWAP", "tf": "1H", "dir": "LONG",
+            "type": "BREAKOUT", "sig_ts": sig_ts, "shadow": False,
+            "result": "WIN", "rec_ts": now_ms - 10_000
+        }}}
+        Path("history_ledger.json").write_text(json.dumps(ledger), encoding="utf-8")
+        state = {"live": [], "shadow": [], "sltp_compare": [],
+                 "results": [], "kline_review": [review]}
+        self.ns["restore_orphaned_tracking"](state)
+        self.assertEqual(review["status"], "ACTIVE")
+        self.assertEqual(len(state["shadow"]), 1)
+
+
 if __name__ == "__main__":
     unittest.main()

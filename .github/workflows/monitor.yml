@@ -33,13 +33,17 @@ jobs:
         git commit -m "state: $(date -u +%Y-%m-%dT%H:%M:%SZ)" || echo "nothing to commit"
         git pull --rebase --autostash
         git push
-    - name: Upload K-line review ZIP
+    - name: Upload review and state snapshot
+      if: always()
       uses: actions/upload-artifact@v4
       with:
-        name: okx-kline-review-${{ github.run_id }}
-        path: kline_review_export.json
+        name: okx-review-state-${{ github.run_id }}
+        path: |
+          kline_review_export.json
+          bus_state.json
+          history_ledger.json
         if-no-files-found: warn
-        retention-days: 30
+        retention-days: 90
     - name: Notify on failure
       if: failure()
       run: |
