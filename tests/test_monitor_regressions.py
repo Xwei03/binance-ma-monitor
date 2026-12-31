@@ -108,7 +108,8 @@ class TrackingReconciliationTests(unittest.TestCase):
                 "shadow" if is_shadow else "live"
             ]),
             "valid_trade_levels": lambda side, entry, sl, tp:
-                (sl < entry < tp) if side == "LONG" else (tp < entry < sl)
+                (sl < entry < tp) if side == "LONG" else (tp < entry < sl),
+            "log": lambda *args: None
         }
         load_function("restore_orphaned_tracking", self.ns)
 
