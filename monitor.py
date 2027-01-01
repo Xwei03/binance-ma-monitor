@@ -1136,7 +1136,7 @@ def daily_report(st):
     live_short_symbols = len({x.get("sym") for x in live_short})
     L.append(f"正式信号同向集中（在追笔数/币种数）：多{len(live_long)}/{live_long_symbols} 空{len(live_short)}/{live_short_symbols}")
     if sh or st.get("shadow") or st.get("sltp_compare"):
-        L.append(f"\n👻 影子单统计（大盘方向 / 低波 / 策略实验室A-M）")
+        L.append(f"\n👻 影子单统计（策略实验室A-M）")
         open_sh = st.get("shadow", [])
         long_sh = [x for x in open_sh if x.get("dir") == "LONG"]
         short_sh = [x for x in open_sh if x.get("dir") == "SHORT"]
@@ -1151,7 +1151,7 @@ def daily_report(st):
         for k, sb in sorted(groups.items()):
             w, l, be = (sum(1 for r in sb if r["result"] == x) for x in ("WIN", "LOSS", "BE"))
             ma = sum([r["mfe"] for r in sb if "mfe" in r]) / max(sum(1 for r in sb if "mfe" in r), 1)
-            L.append(f"  【影子组[{k}]：盈{w} 损{l} 保本{be} 胜率{(w/(w+l+be)*100) if (w+l+be) else 0:.0f}% MFE均{ma:.2f}%】")
+            L.append(f"  【影子组[{k}]：盈{w} 损{l} 保本{be} 胜率{(w/(w+l)*100) if (w+l) else 0:.0f}% MFE均{ma:.2f}%】")
             for r in sb:
                 t_open = datetime.fromtimestamp((r.get("alert_ts") or r.get("sig_ts"))/1000, BJ_TZ).strftime("%m-%d %H:%M") if (r.get("alert_ts") or r.get("sig_ts")) else ""
                 t_close = datetime.fromtimestamp(r["rec_ts"]/1000, BJ_TZ).strftime("%m-%d %H:%M") if r.get("rec_ts") else ""
@@ -1781,8 +1781,6 @@ def scan():
         save_state(st)
         write_review_export(st)
         return
-    btc_dir = get_btc_direction()
-    vol_status = get_btc_vol_status()
     for tf, (bar, n, _, _) in TF.items():
         if stop or not tf_run(tf): continue
         hits = []
@@ -1865,7 +1863,10 @@ def scan():
             except Exception as e: log(f"[SCAN] {sym} {tf} {type(e).__name__} {e}")
         hits.sort(key=lambda x: -x["score"])
         cnt = 0
-        for s in hits[:MAX_SEND_PER_SCAN]:
+        # MAX_LIVE is a global cap across both timeframes; never evict existing trackers.
+        remaining_slots = max(0, MAX_LIVE - len(st.get("live", [])))
+        send_limit = min(MAX_SEND_PER_SCAN, remaining_slots)
+        for s in hits[:send_limit]:
             if send_signal(st, s):
                 cnt += 1
             time.sleep(.3)
