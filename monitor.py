@@ -18,7 +18,7 @@ GAP_ATR = {"1H": 2.5, "1D": 2.5}
 GAP_CAP = {"1H": 0.04, "1D": 0.10}
 DEDUP_BARS, COOL_BARS = 8, 12
 KEEP_SENT_DAYS, KEEP_RESULT_DAYS = 110, 7
-MAX_SEND_PER_SCAN, MAX_LIVE, MIN_VOL, MAX_SHADOW = 20, 20, 10000000, 300
+MAX_SEND_PER_SCAN, MAX_LIVE, MIN_VOL, MAX_SHADOW = 20, 20, 10000000, 600
 CN = {"1H": "1小时", "1D": "1天"}
 DIR = {"LONG": "做多", "SHORT": "做空"}
 TYP = {
@@ -40,6 +40,10 @@ TYP = {
     "LAB_K": "实验室K趋势突破位置量能过滤",
     "LAB_L": "实验室L最大止损距离过滤",
     "LAB_M": "实验室M Opus完整规则版",
+    "LAB_N": "实验室N逆势突破结构确认",
+    "LAB_O": "实验室O高波动追空过滤",
+    "LAB_P": "实验室P突破末端过热过滤",
+    "LAB_Q": "实验室Q震荡埋伏结构确认",
     "SLTP_CURRENT": "止盈止损对照-现行",
     "SLTP_OPUS": "止盈止损对照-Opus",
     "SLTP_STRUCTURE": "止盈止损对照-优化结构"
@@ -1177,7 +1181,7 @@ def daily_report(st):
     live_short_symbols = len({x.get("sym") for x in live_short})
     L.append(f"正式信号同向集中（在追笔数/币种数）：多{len(live_long)}/{live_long_symbols} 空{len(live_short)}/{live_short_symbols}")
     if sh or st.get("shadow") or st.get("sltp_compare"):
-        L.append(f"\n👻 影子单统计（策略实验室A-M）")
+        L.append(f"\n👻 影子单统计（策略实验室A-Q）")
         open_sh = st.get("shadow", [])
         long_sh = [x for x in open_sh if x.get("dir") == "LONG"]
         short_sh = [x for x in open_sh if x.get("dir") == "SHORT"]
@@ -1620,12 +1624,63 @@ def strategy_lab_shadow(st, sym, tf, d):
                     j_confirmed.append(("LAB_J", "LONG")); break
     candidates.extend(j_confirmed)
 
+    # N: only accept a breakout when the closed 4H trend agrees and the
+    # breakout candle confirms direction with volume. Shadow-only; no live gate.
+    h4_up = bool("4h_ema20" in row.index and pd.notna(row.get("4h_ema20"))
+                 and pd.notna(row.get("4h_ema50")) and row["4h_ema20"] > row["4h_ema50"])
+    h4_dn = bool("4h_ema20" in row.index and pd.notna(row.get("4h_ema20"))
+                 and pd.notna(row.get("4h_ema50")) and row["4h_ema20"] < row["4h_ema50"])
+    if close > float(row["prior_high"]) and h4_up and close > float(row["open"]) and float(row["vol_ratio"]) >= 1.20:
+        candidates.append(("LAB_N", "LONG"))
+    if close < float(row["prior_low"]) and h4_dn and close < float(row["open"]) and float(row["vol_ratio"]) >= 1.20:
+        candidates.append(("LAB_N", "SHORT"))
+
+    # O: isolate the oversold/high-volatility short-chase risk.
+    delta = base.close.diff()
+    gain = delta.clip(lower=0).ewm(alpha=1/14, adjust=False, min_periods=14).mean()
+    loss = (-delta.clip(upper=0)).ewm(alpha=1/14, adjust=False, min_periods=14).mean()
+    rs = gain / loss.replace(0, float("nan"))
+    rsi_now = float((100 - 100/(1+rs)).iloc[-1]) if pd.notna(rs.iloc[-1]) else 50.0
+    atr_rank_series = base["atr"].rolling(100, min_periods=20).apply(
+        lambda z: float((z <= z[-1]).sum())/len(z), raw=True
+    )
+    atr_rank = float(atr_rank_series.iloc[-1]) if pd.notna(atr_rank_series.iloc[-1]) else 0.5
+    if close < float(row["prior_low"]) and not (rsi_now < 35 and atr_rank >= 0.90):
+        candidates.append(("LAB_O", "SHORT"))
+
+    # P: exclude climactic/overextended breakouts, testing the A baseline.
+    stretch_now = abs(close - float(row["ema20"])) / atr_now
+    body_now = abs(close - float(row["open"])) / atr_now
+    if close > float(row["prior_high"]) and rsi_now < 72 and stretch_now < 1.80 and not (body_now >= 1.50 and float(row["vol_ratio"]) >= 1.50):
+        candidates.append(("LAB_P", "LONG"))
+    if close < float(row["prior_low"]) and rsi_now > 28 and stretch_now < 1.80 and not (body_now >= 1.50 and float(row["vol_ratio"]) >= 1.50):
+        candidates.append(("LAB_P", "SHORT"))
+
+    # Q: conservative early-entry shadow; require directional EMA structure,
+    # ADX strength, and a non-exhausted candle before treating a setup as ready.
+    up_move = bool(float(row["ema20"]) > float(row["ema50"]) and close > float(row["ema20"]))
+    down_move = bool(float(row["ema20"]) < float(row["ema50"]) and close < float(row["ema20"]))
+    adx_up, adx_down = base.high.diff(), -base.low.diff()
+    pdm = adx_up.where((adx_up > adx_down) & (adx_up > 0), 0.0)
+    mdm = adx_down.where((adx_down > adx_up) & (adx_down > 0), 0.0)
+    tr_s = pd.concat([base.high-base.low, (base.high-prev).abs(), (base.low-prev).abs()], axis=1).max(axis=1)
+    atr_s = tr_s.ewm(alpha=1/14, adjust=False, min_periods=14).mean()
+    dip = 100*pdm.ewm(alpha=1/14, adjust=False, min_periods=14).mean()/atr_s.replace(0,float("nan"))
+    dim = 100*mdm.ewm(alpha=1/14, adjust=False, min_periods=14).mean()/atr_s.replace(0,float("nan"))
+    dx = 100*(dip-dim).abs()/(dip+dim).replace(0,float("nan"))
+    adx_series = dx.ewm(alpha=1/14, adjust=False, min_periods=14).mean()
+    adx_now = float(adx_series.iloc[-1]) if pd.notna(adx_series.iloc[-1]) else 0.0
+    if adx_now >= 18 and up_move and close > float(row["open"]) and float(row["vol_ratio"]) >= 0.90 and stretch_now <= 1.25:
+        candidates.append(("LAB_Q", "LONG"))
+    if adx_now >= 18 and down_move and close < float(row["open"]) and float(row["vol_ratio"]) >= 0.90 and stretch_now <= 1.25:
+        candidates.append(("LAB_Q", "SHORT"))
+
     # Shadow fills use the just-closed signal candle's close; no exchange order is sent.
     signal_ts = int(row["timestamp"])
     shadow_bar = d.copy()
     shadow_bar.loc[shadow_bar.index[-1], "ts"] = signal_ts
     for variant, side in candidates:
-        reason = {"LAB_D":"策略实验室-D回踩确认", "LAB_E":"策略实验室-E末端过滤", "LAB_F":"策略实验室-F盈利保护", "LAB_G":"策略实验室-G反转承接确认", "LAB_H":"策略实验室-H假突破收回确认", "LAB_I":"策略实验室-I突破末端过滤增强", "LAB_J":"策略实验室-J假突破趋势确认"}.get(variant, "策略实验室-" + variant[-1])
+        reason = {"LAB_D":"策略实验室-D回踩确认", "LAB_E":"策略实验室-E末端过滤", "LAB_F":"策略实验室-F盈利保护", "LAB_G":"策略实验室-G反转承接确认", "LAB_H":"策略实验室-H假突破收回确认", "LAB_I":"策略实验室-I突破末端过滤增强", "LAB_J":"策略实验室-J假突破趋势确认", "LAB_N":"策略实验室-N逆势突破结构确认", "LAB_O":"策略实验室-O高波动追空过滤", "LAB_P":"策略实验室-P突破末端过热过滤", "LAB_Q":"策略实验室-Q震荡埋伏结构确认"}.get(variant, "策略实验室-" + variant[-1])
         if shadow_exists(st, sym, tf, side=side, reason=reason):
             continue
         sl = close - 1.5*atr_now if side == "LONG" else close + 1.5*atr_now
