@@ -31,7 +31,7 @@ jobs:
         git add bus_state.json
         if [ -f history_ledger.json ]; then git add history_ledger.json; fi
         if [ -f kline_review_archive.json ]; then git add kline_review_archive.json; fi
-        if [ -d reports/daily ]; then git add reports/daily/*.txt; fi
+        if [ -d reports/daily ] && find reports/daily -maxdepth 1 -type f -name "*.txt" -print -quit | grep -q .; then git add reports/daily/*.txt; fi
         git commit -m "state: $(date -u +%Y-%m-%dT%H:%M:%SZ)" || echo "nothing to commit"
         git pull --rebase --autostash
         git push
