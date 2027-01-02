@@ -1219,7 +1219,7 @@ def daily_report(st):
     report_dir = os.path.join("reports", "daily")
     os.makedirs(report_dir, exist_ok=True)
     report_path = os.path.join(report_dir, f"daily_report_{today}.txt")
-    report_text = "\\n".join(str(line) for line in L) + "\\n"
+    report_text = "\n".join(str(line) for line in L) + "\n"
     tmp_path = report_path + ".tmp"
     with open(tmp_path, "w", encoding="utf8") as report_file:
         report_file.write(report_text)
