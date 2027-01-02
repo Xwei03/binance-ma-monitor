@@ -18,7 +18,7 @@ GAP_ATR = {"1H": 2.5, "1D": 2.5}
 GAP_CAP = {"1H": 0.04, "1D": 0.10}
 DEDUP_BARS, COOL_BARS = 8, 12
 KEEP_SENT_DAYS, KEEP_RESULT_DAYS = 110, 7
-MAX_SEND_PER_SCAN, MAX_LIVE, MIN_VOL, MAX_SHADOW = 20, 20, 10000000, 300
+MAX_SEND_PER_SCAN, MAX_LIVE, MIN_VOL, MAX_SHADOW = 20, 20, 10000000, 600
 CN = {"1H": "1小时", "1D": "1天"}
 DIR = {"LONG": "做多", "SHORT": "做空"}
 TYP = {
@@ -1641,11 +1641,10 @@ def strategy_lab_shadow(st, sym, tf, d):
     loss = (-delta.clip(upper=0)).ewm(alpha=1/14, adjust=False, min_periods=14).mean()
     rs = gain / loss.replace(0, float("nan"))
     rsi_now = float((100 - 100/(1+rs)).iloc[-1]) if pd.notna(rs.iloc[-1]) else 50.0
-    atr_rank = float((base["atr"].rolling(100, min_periods=20).apply(
+    atr_rank_series = base["atr"].rolling(100, min_periods=20).apply(
         lambda z: float((z <= z[-1]).sum())/len(z), raw=True
-    )).iloc[-1]) if pd.notna(base["atr"].rolling(100, min_periods=20).apply(
-        lambda z: float((z <= z[-1]).sum())/len(z), raw=True
-    ).iloc[-1]) else 0.5
+    )
+    atr_rank = float(atr_rank_series.iloc[-1]) if pd.notna(atr_rank_series.iloc[-1]) else 0.5
     if close < float(row["prior_low"]) and not (rsi_now < 35 and atr_rank >= 0.90):
         candidates.append(("LAB_O", "SHORT"))
 
@@ -1669,7 +1668,8 @@ def strategy_lab_shadow(st, sym, tf, d):
     dip = 100*pdm.ewm(alpha=1/14, adjust=False, min_periods=14).mean()/atr_s.replace(0,float("nan"))
     dim = 100*mdm.ewm(alpha=1/14, adjust=False, min_periods=14).mean()/atr_s.replace(0,float("nan"))
     dx = 100*(dip-dim).abs()/(dip+dim).replace(0,float("nan"))
-    adx_now = float(dx.ewm(alpha=1/14, adjust=False, min_periods=14).mean().iloc[-1]) if pd.notna(dx.ewm(alpha=1/14, adjust=False, min_periods=14).mean().iloc[-1]) else 0.0
+    adx_series = dx.ewm(alpha=1/14, adjust=False, min_periods=14).mean()
+    adx_now = float(adx_series.iloc[-1]) if pd.notna(adx_series.iloc[-1]) else 0.0
     if adx_now >= 18 and up_move and close > float(row["open"]) and float(row["vol_ratio"]) >= 0.90 and stretch_now <= 1.25:
         candidates.append(("LAB_Q", "LONG"))
     if adx_now >= 18 and down_move and close < float(row["open"]) and float(row["vol_ratio"]) >= 0.90 and stretch_now <= 1.25:
