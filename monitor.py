@@ -721,6 +721,31 @@ def review_pack(d):
         })
     return rows
 
+def archive_evicted_reviews(records):
+    """Persist closed review records before the bounded live state is trimmed."""
+    if not records:
+        return
+    path = "kline_review_archive.json"
+    try:
+        with open(path, encoding="utf8") as f:
+            archive = json.load(f)
+    except FileNotFoundError:
+        archive = {"version": 1, "records": []}
+    except (OSError, json.JSONDecodeError) as e:
+        raise RuntimeError(f"[REVIEW_ARCHIVE_READ_FAILED] {path}; refusing to overwrite: {e}") from e
+    if not isinstance(archive, dict) or not isinstance(archive.get("records", []), list):
+        raise RuntimeError(f"[REVIEW_ARCHIVE_INVALID] {path}; refusing to overwrite")
+    saved = {str(x.get("id")): x for x in archive.get("records", []) if isinstance(x, dict) and x.get("id")}
+    for item in records:
+        if isinstance(item, dict) and item.get("id") and item.get("status") != "ACTIVE":
+            saved[str(item["id"])] = item
+    archive["version"] = 1
+    archive["records"] = list(saved.values())
+    with open(path + ".tmp", "w", encoding="utf8") as f:
+        json.dump(archive, f, ensure_ascii=False, separators=(",", ":"))
+    os.replace(path + ".tmp", path)
+
+
 def trim_review_records(st):
     # Keep formal/live reviews separately from shadow experiments so shadow
     # traffic cannot evict the records needed for production post-mortems.
@@ -739,6 +764,11 @@ def trim_review_records(st):
     live_closed.sort(key=lambda x: int(x.get("closed_at", x.get("created_at", 0)) or 0))
     shadow_closed.sort(key=lambda x: int(x.get("closed_at", x.get("created_at", 0)) or 0))
     kept = live_active + live_closed[-600:] + live_lost + shadow_active + shadow_closed[-300:] + shadow_lost
+    kept_ids = {str(x.get("id")) for x in kept if x.get("id")}
+    evicted = [x for x in records if x.get("id") and str(x.get("id")) not in kept_ids]
+    # Closed shadow detail used to disappear after the 300-record cap. Archive
+    # every evicted closed review before removing it from the compact state.
+    archive_evicted_reviews(evicted)
     seen, unique = set(), []
     for item in kept:
         rid = item.get("id")
@@ -815,11 +845,22 @@ def review_finish(st, s, result, is_shadow=False, exit_ts=None):
         item["closed_ts"] = int(exit_ts) if exit_ts is not None else int(time.time() * 1000)
 
 def write_review_export(st):
+    archive_records = []
+    try:
+        with open("kline_review_archive.json", encoding="utf8") as f:
+            archive_records = json.load(f).get("records", [])
+    except FileNotFoundError:
+        pass
+    except (OSError, json.JSONDecodeError, AttributeError, TypeError) as e:
+        raise RuntimeError(f"[REVIEW_ARCHIVE_READ_FAILED] kline_review_archive.json: {e}") from e
+    merged = {str(x.get("id")): x for x in archive_records if isinstance(x, dict) and x.get("id")}
+    merged.update({str(x.get("id")): x for x in st.get("kline_review", []) if isinstance(x, dict) and x.get("id")})
     payload = {
-        "format": "okx_usdt_swap_kline_review_v2",
+        "format": "okx_usdt_swap_kline_review_v3",
         "updated_at": int(time.time()),
         "description": "Up to 100 closed candles at or before signal_ts in pre; only candles after signal_ts in post; OHLCV, EMA20/60/120 and ATR14. Each new record includes signal-time diagnostics: candle anatomy, EMA20/50/200, RSI, MACD, ADX/DI, relative volume, ATR percentile, confirmed BOS structure, 4H bias from closed 1H bars, UTC VWAP/previous-day levels, five-factor descriptive scores, and the last five closed candles. Diagnostics do not create or filter live signals.",
-        "records": st.get("kline_review", []),
+        "records": list(merged.values()),
+        "records_note": "Includes compact current records plus append-only archived closed/tracking-lost reviews; deduplicated by review id.",
         "score_observations": list(st.get("score_observations", {}).values()),
         "score_observations_note": "Both directional five-pillar scores, each pillar's sub-scores, and raw indicator metrics are recorded for every scanned closed candle including sub-60 observations. Scores are research only, not live triggers."
     }
