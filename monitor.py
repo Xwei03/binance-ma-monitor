@@ -1214,6 +1214,17 @@ def daily_report(st):
                 mae_str = f" 险情{r.get('mae_pct',0):.0f}%" if "mae_pct" in r else ""
                 L.append(f"  {r['tf']}{TYP.get(r['type'],r['type'])} {r['sym'].replace('-USDT-SWAP','')} {DIR.get(r.get('dir',''),'?')} 分数{r.get('score',0)} 入场{_price(r.get('entry',0))} 止损{_price(r.get('sl',0))} 止盈{_price(r.get('tp',0))} MFE={r.get('mfe',0):.2f}% 进度{r.get('mfe_pct',0):.0f}%{mae_str} 开仓{t_str} {tail}")
     L.append(f"\n📋 正式在追：{len(lv)}条（明细不在日报展开，系统继续跟踪）")
+    # Save the complete, unsplit report before sending Feishu batches.
+    # The UTC date matches the existing once-per-UTC-day report guard.
+    report_dir = os.path.join("reports", "daily")
+    os.makedirs(report_dir, exist_ok=True)
+    report_path = os.path.join(report_dir, f"daily_report_{today}.txt")
+    report_text = "\n".join(str(line) for line in L) + "\n"
+    tmp_path = report_path + ".tmp"
+    with open(tmp_path, "w", encoding="utf8") as report_file:
+        report_file.write(report_text)
+    os.replace(tmp_path, report_path)
+    log("DAILY_REPORT_SAVED", report_path, len(report_text))
     if post_long(L):
         st["last_report"] = today
         archive_daily_snapshot(today, lv, st.get("shadow", []), st.get("sltp_compare", []))
